@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/pombo.png" alt="Pombo" width="180"></p>
+
 # 🕊️ Pombo
 
 **Um bot do Telegram (ou o seu WhatsApp) para cada pasta do seu computador, rodando o Claude Code.**
