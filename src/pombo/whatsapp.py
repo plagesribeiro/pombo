@@ -42,10 +42,12 @@ FORMATO = ('Formato da resposta (é WhatsApp): *negrito* com UM asterisco de cad
 LUGARES = ["/opt/homebrew/bin", "/usr/local/bin", "~/go/bin", "~/.local/bin", "/home/linuxbrew/.linuxbrew/bin",
            "/usr/bin", "/snap/bin"]
 EXT_VOZ = (".ogg", ".oga", ".opus")
+EXT_FIGURINHA = (".webp",)  # .webp sai como figurinha (512x512, de preferência com fundo transparente)
 FOTOS = ("image", "sticker")
 ARQUIVOS = ("video", "document", "gif", "ptv")  # o resto (localização, contato, enquete) vai como texto
 COMANDOS = {"/novo", "/parar", "/status", "/rotinas", "/rodar", "/atualizar", "/ajuda", "/help", "/start"}
 MAX_IDADE_S = 24 * 3600
+FOTO_HD_S = 5  # foto em HD chega em dobro (normal + HD, mesma legenda) com até ~1-2 s de diferença
 CACHE_GRUPO_S = 60  # como o Telegram: mensagem com mais de um dia (computador desligado) não é respondida
 # grupos-do-dono: quanto tempo vale a resposta guardada (o dono está no grupo?). O "não" vale pouco: o wacli pode
 # ainda não ter a lista de quem está num grupo em que o bot acabou de entrar
@@ -55,6 +57,9 @@ MAX_VISTAS = 2000
 MAX_ENVIADAS = 1000
 MAX_TRANSCRICOES = 300  # áudios transcritos guardados (o histórico mostra o texto em vez de só "[áudio]")
 TRANSCRICAO_MAX = 2000  # cada transcrição guardada vai cortada nesse tamanho
+CONTEXTO_MIDIAS_MSGS = 25    # anexos de mensagens anteriores ao pedido: das últimas 25 (reações contam)...
+CONTEXTO_MIDIAS_S = 1800     # ... de até 30 min antes...
+CONTEXTO_MIDIAS_MAX = 4      # ... no máximo 4 (e o da mensagem citada)
 CONTEXTO_POR_MENSAGEM = 400  # cada mensagem do histórico vai cortada nesse tamanho (a citada vai inteira)
 
 
@@ -398,9 +403,19 @@ class Wacli:
         self.ultimo_destino = str(d.get("to") or "")
         return d.get("id")
 
-    def enviar_arquivo(self, chat, caminho):
-        voz = caminho.lower().endswith(EXT_VOZ)
-        args = ["send", "voice" if voz else "file", "--to", chat, "--file", caminho]
+    def enviar_arquivo(self, chat, caminho, legenda=None, responder_a=None):
+        ext = caminho.lower()
+        tipo = "voice" if ext.endswith(EXT_VOZ) else "sticker" if ext.endswith(EXT_FIGURINHA) else "file"
+        args = ["send", tipo, "--to", chat, "--file", caminho]
+        if legenda and tipo == "file":
+            args += ["--caption", legenda]
+        if responder_a:
+            try:
+                return self.rodar(args + ["--reply-to", str(responder_a)], timeout=600).get("id")
+            except ErroWhatsApp as e:
+                if "reply" not in str(e).lower() and "quot" not in str(e).lower():
+                    raise
+                self.log(f"não deu para citar a mensagem ({e}); mandando sem citar")
         return self.rodar(args, timeout=600).get("id")
 
     def reagir(self, chat, mid, emoji, remetente=None):
@@ -993,6 +1008,7 @@ class CanalWhatsApp:
         self._trava = threading.Lock()
         self._pendentes = set()  # textos sendo mandados agora (o diário pode mostrar antes de o envio voltar)
         self._midia_em_envio = {}  # conversa -> quantos arquivos/áudios o bot está mandando nela agora
+        self._fotos_recentes = {}  # (conversa, quem, legenda) -> (quando, id): a foto HD que o WhatsApp manda em dobro
         self._grupos_meus = {}     # grupo -> (quando conferiu, só você está nele?)
         self._a_concluir = {}      # mensagem -> Reacao que espera a resposta sair para tirar a reação
         self._na_fila = {}         # mensagem -> "⏳" (esperou na fila: a reação sai junto no fim)
@@ -1204,13 +1220,13 @@ class CanalWhatsApp:
         except Exception as e:
             self.r.log(f"aviso não foi: {e}")
 
-    def enviar_arquivo(self, chat, caminho):
+    def enviar_arquivo(self, chat, caminho, legenda=None, responder_a=None):
         # o wacli grava a mensagem (e ela aparece no diário) antes de devolver o id: enquanto isso, mídia "minha"
         # nesta conversa é do próprio bot
         with self._trava:
             self._midia_em_envio[chat] = self._midia_em_envio.get(chat, 0) + 1
         try:
-            mid = self.wa.enviar_arquivo(chat, caminho)
+            mid = self.wa.enviar_arquivo(chat, caminho, legenda=legenda, responder_a=responder_a)
             self.anotar_enviada(mid)
             return mid
         finally:
@@ -1627,6 +1643,10 @@ class CanalWhatsApp:
             texto = (m.get("MediaCaption") if midia else m.get("Text")) or ""
         if not midia and not texto.strip():
             return None
+        gemea = self._foto_gemea(m, chat, mid, midia, texto)
+        if gemea:
+            r.log(f"ignorado: {mid} é a cópia HD da foto {gemea} (mesma legenda, segundos depois)")
+            return False
         de_mim = bool(m.get("FromMe"))
         prefixo = (wa.get("prefixo") or "").strip()
         if de_mim:
@@ -1670,7 +1690,11 @@ class CanalWhatsApp:
             nome = "" if not convidado else f"{(m.get('SenderName') or '').strip()} (+{de})".strip()
         # gatilho
         citada_id = m.get("quoted_msg_id") or ""
-        responde_ao_bot = bool(citada_id) and citada_id in (est.get("enviadas") or [])
+        citada_msg = self._mensagem_ou_nada(chat, citada_id) if citada_id else None
+        # responder (citar) uma mensagem do bot chama o bot. No número do bot, vale qualquer mensagem que saiu dele,
+        # inclusive as mandadas por fora do Pombo (um `wacli send` de outro pedido, uma figurinha)
+        responde_ao_bot = bool(citada_id) and (citada_id in (est.get("enviadas") or [])
+                                               or bool(citada_msg and self._eh_do_bot(citada_msg)))
         if onde == "meu_grupo":
             precisa = False  # o grupo é só desta pasta, como um chat do Telegram
         elif onde == "eu":
@@ -1720,9 +1744,13 @@ class CanalWhatsApp:
         elif midia:
             msg["arquivos"] = [{"nome": m.get("Filename") or midia, "anexo": anexo}]
         if citada_id:
-            q = self._mensagem_ou_nada(chat, citada_id)
+            q = citada_msg
             msg["citada"] = {"id": citada_id, "texto": self._texto_inteiro(q) if q else "",
                              "quem": self._quem(q) if q else ""}
+            if q and (q.get("MediaType") or "").lower() in ("audio", "ptt") and not msg["citada"]["texto"] \
+                    and not aberto:
+                # áudio citado ainda sem transcrição ("@bot responde isso" citando um áudio): transcreve ao rodar
+                msg["citada"]["audio"] = (chat, citada_id)
         publico = onde == "grupo" or (onde == "privada" and wa.get("meu_numero", True))
         partes = []
         if publico:
@@ -1749,7 +1777,25 @@ class CanalWhatsApp:
             self._remetentes[mid] = quem
             for k in list(self._remetentes)[:-200]:
                 self._remetentes.pop(k, None)
+        if midia in FOTOS and texto.strip():
+            with self._trava:
+                self._fotos_recentes[(chat, remetente or ("eu" if de_mim else ""), texto.strip())] = (quando(m), mid)
+                for k in list(self._fotos_recentes)[:-50]:
+                    self._fotos_recentes.pop(k, None)
         return msg
+
+    def _foto_gemea(self, m, chat, mid, midia, texto):
+        """Foto mandada em HD: o WhatsApp manda duas mensagens (a normal e a HD) com a mesma legenda, ~1 s uma da
+        outra, e cada uma viraria um pedido. Devolve o id da primeira se esta for a segunda (só fotos com legenda,
+        da mesma pessoa, na mesma conversa, até FOTO_HD_S depois); senão ""."""
+        if midia not in FOTOS or not texto.strip():
+            return ""
+        quem = m.get("SenderJID") or ("eu" if m.get("FromMe") else "")
+        with self._trava:
+            antes = self._fotos_recentes.get((chat, quem, texto.strip()))
+        if not antes or antes[1] == mid:
+            return ""
+        return antes[1] if abs(quando(m) - antes[0]) <= FOTO_HD_S else ""
 
     def _mensagem_ou_nada(self, chat, mid):
         try:
@@ -1837,6 +1883,63 @@ class CanalWhatsApp:
             return []
         return [x for x in msgs if isinstance(x, dict) and not x.get("ReactionEmoji") and not x.get("ReactionToID")
                 and not x.get("Revoked")]
+
+    def midias_do_contexto(self, m, pasta, ja=()):
+        """Fotos, vídeos e arquivos que vieram ANTES do pedido (alguém manda a foto e, noutra mensagem, marca o bot) e
+        o anexo da mensagem citada: baixa e devolve linhas para o prompt, com o caminho. Só as últimas
+        CONTEXTO_MIDIAS_MSGS mensagens, de até CONTEXTO_MIDIAS_S antes do pedido, no máximo CONTEXTO_MIDIAS_MAX
+        anexos. ja: ids de mensagens cujos anexos já foram (a do pedido e as pendentes)."""
+        chat, mid = m.get("chat"), m.get("id")
+        if not chat or not mid:
+            return []
+        ja = set(ja) | {mid}
+        candidatos = []
+        citada = (m.get("citada") or {}).get("id")
+        # a citada e, se ela também cita outra, a cadeia (até 6): "@bot olha isso" citando a foto, e depois
+        # alguém responde à resposta do bot
+        seguir, cadeia = citada, set()
+        while seguir and seguir not in cadeia and len(cadeia) < 6:
+            cadeia.add(seguir)
+            q = self._mensagem_ou_nada(chat, seguir)
+            if not q:
+                break
+            if seguir not in ja:
+                candidatos.append((q, True))
+            seguir = q.get("quoted_msg_id") or ""
+        msgs = self._mensagens_em_volta(chat, mid, CONTEXTO_MIDIAS_MSGS, 0)
+        ref = next((quando(x) for x in msgs if x.get("MsgID") == mid), 0) or time.time()
+        for x in reversed(msgs):
+            if x.get("MsgID") in ja or x.get("MsgID") in cadeia or self._eh_do_bot(x):
+                continue
+            if quando(x) and ref - quando(x) > CONTEXTO_MIDIAS_S:
+                break
+            candidatos.append((x, False))
+        linhas, vistos = [], set()
+        for x, foi_citada in candidatos:
+            midia = (x.get("MediaType") or "").lower()
+            if not midia or midia in ("audio", "ptt") or x.get("MsgID") in vistos:
+                continue
+            if len(vistos) >= CONTEXTO_MIDIAS_MAX:
+                break
+            vistos.add(x.get("MsgID"))
+            nome = {"image": "uma foto", "sticker": "uma figurinha", "video": "um vídeo", "ptv": "um vídeo",
+                    "gif": "um gif"}.get(midia, f'o arquivo "{x.get("Filename") or midia}"')
+            hora = dt.datetime.fromtimestamp(quando(x)).strftime("%H:%M") if quando(x) else ""
+            onde = "na mensagem citada" if foi_citada else f"pouco antes ({hora})"
+            legenda = self._texto_inteiro(x)
+            if re.fullmatch(r"(?i)sent (an? )?(image|photo|video|sticker|document|gif|file)", legenda):
+                legenda = ""
+            legenda = f' com a legenda «{legenda[:200]}»' if legenda else ""
+            try:
+                caminho = self.baixar((chat, x.get("MsgID")), pasta)
+            except Exception as e:  # noqa: BLE001 (um anexo que não baixa não derruba o pedido)
+                linhas.append(f"{self._quem(x)} mandou {nome} {onde}{legenda}, mas não consegui baixar ({e}).")
+                continue
+            dica = ("abra com a ferramenta Read" if midia in FOTOS or caminho.lower().endswith((".pdf", ".txt", ".md"))
+                    else "é um vídeo: para entender, use as ferramentas que tiver para tirar quadros e o áudio"
+                    if midia in ("video", "ptv", "gif") else "abra com a ferramenta Read, se for um formato que ela lê")
+            linhas.append(f"{self._quem(x)} mandou {nome} {onde}{legenda}: {caminho} ({dica}).")
+        return linhas
 
     def historico(self, m):
         """As últimas mensagens desta conversa (as suas, as do bot e as dos outros), buscadas na hora de rodar. Se a

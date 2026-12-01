@@ -172,6 +172,14 @@ Dois jeitos (`whatsapp.meu_numero`):
 | `checar` | comando (lista, ex.: `["./checar-email.sh"]`) que roda antes, na pasta do bot, por até 60 s. Saída 0 com texto: o agente roda e recebe o texto como "Novidades encontradas pelo checador:". Saída 0 sem texto ou código 1: a rotina não roda nessa vez (só fica no log; economiza o modelo). Outro erro: roda normalmente. Rodar agora (`/rodar`, painel) roda mesmo sem novidade |
 | `modelo`, `esforco` | o modelo e o esforço só desta rotina (vazio = os do bot). Ex.: `haiku` para uma checagem barata |
 
+## Mensagens agendadas (lembretes pedidos na conversa)
+
+Diferente das rotinas (que rodam o agente num horário fixo), qualquer conversa pode agendar uma mensagem pronta: o agente
+escreve numa linha sozinha `AGENDAR: AAAA-MM-DD HH:MM | texto` e o Pombo manda esse texto naquela mesma conversa no
+horário (até 90 dias, no máximo 20 pendentes por conversa; computador dormindo: manda até 6 h depois, senão descarta).
+`DESAGENDAR: id` desmarca. As pendentes ficam em `estado/<bot>.json` (`agendadas`) e vão como contexto em cada pedido
+daquela conversa. Vale também para convidados nos grupos (o destino é sempre a conversa onde foi pedido).
+
 Responder (citar) a mensagem de uma rotina continua a conversa daquela rodada. Mensagem sem citar continua a conversa
 normal do chat: a rotina não toma o lugar dela.
 

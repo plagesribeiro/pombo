@@ -54,12 +54,14 @@ class Telegram:
             raise ErroTelegram(metodo, d.get("error_code"), d.get("description"))
         return d["result"]
 
-    def enviar_arquivo(self, chat, caminho, legenda=None):
+    def enviar_arquivo(self, chat, caminho, legenda=None, responder_a=None):
         limite = "----pombo" + uuid.uuid4().hex
         nome = os.path.basename(caminho)
         tipo = mimetypes.guess_type(nome)[0] or "application/octet-stream"
         partes = []
-        for k, v in (("chat_id", str(chat)), ("caption", legenda)):
+        for k, v in (("chat_id", str(chat)), ("caption", legenda),
+                     ("reply_to_message_id", str(responder_a) if responder_a else None),
+                     ("allow_sending_without_reply", "true" if responder_a else None)):
             if v:
                 partes.append(f'--{limite}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
         with open(caminho, "rb") as f:
@@ -244,8 +246,8 @@ class CanalTelegram:
         except Exception:
             pass
 
-    def enviar_arquivo(self, chat, caminho):
-        r = self.tg.enviar_arquivo(chat, caminho)
+    def enviar_arquivo(self, chat, caminho, legenda=None, responder_a=None):
+        r = self.tg.enviar_arquivo(chat, caminho, legenda=legenda, responder_a=responder_a)
         return ((r or {}).get("result") or {}).get("message_id")
 
     def andamento(self, chat, responder_a, inicio="👀 Recebi! Tô vendo aqui…", prefixo=""):
