@@ -164,6 +164,13 @@ Para receber um arquivo, peça ("me manda o PDF da proposta"). O Claude responde
 Pombo manda o arquivo no chat. Bot com `permissoes: "lista"` (e qualquer pedido de quem não é o dono) só manda arquivo
 da pasta dele ou dos anexos que recebeu: quem manda é o Pombo, então a trava de leitura do Claude não valeria ali.
 Nesse modo, o bot também ganha sozinho a leitura dos anexos que chegam (fotos e arquivos ficam fora da pasta dele).
+No fim da linha dá para pôr `| legenda: texto` (foto, vídeo ou documento) e `| responde: /caminho/de/outro/arquivo`
+(o arquivo vai como resposta a outro mandado antes na mesma resposta; `| responde: anterior` = o último). Ex.: uma imagem
+com legenda e, logo depois, o áudio que fala dela, respondendo a ela. No WhatsApp, um `.webp` vai como figurinha.
+
+**Lembretes:** peça "me avisa amanhã às 9h para pagar o boleto". O Claude escreve `AGENDAR: AAAA-MM-DD HH:MM | texto` e
+o Pombo manda esse texto naquela conversa no horário, sozinho (até 90 dias à frente, no máximo 20 pendentes por
+conversa; se o computador estava dormindo, manda até 6 h depois, senão descarta). `DESAGENDAR: id` desmarca.
 
 **Pedido demorado:** o Claude é orientado a responder o rápido numa mensagem só e, no demorado (gerar imagem, pesquisa
 longa), mandar antes um aviso curto ("Pedi a um subagente para gerar a imagem; quando ele voltar eu te mando") e

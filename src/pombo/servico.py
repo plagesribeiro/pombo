@@ -131,6 +131,10 @@ class Servico:
         for bot_id, r in ativos:
             if r.erro and "token" in r.erro:
                 continue
+            try:
+                r.mandar_agendadas()
+            except Exception:
+                log(f"{bot_id}: erro nas mensagens agendadas:\n" + traceback.format_exc())
             marcas = (r.estado.ler().get("rotinas") or {})
             for rot in r.cfg["rotinas"]:
                 ultima = (marcas.get(rot["id"]) or {}).get("marca")

@@ -171,6 +171,25 @@ class Motor(unittest.TestCase):
                 r.enviar_resultado(7, resposta, None, {}, None, restrito=restrito)
             self.assertEqual([c[0][1] for c in env.call_args_list], esperado, (perm, restrito))
 
+    def test_arquivo_com_legenda_e_resposta(self):
+        from unittest import mock
+        from pombo import execucao
+        self.assertEqual(execucao.opcoes_do_arquivo("/a/img.png | legenda: Parte 1: F2 | responde: anterior"),
+                         ("/a/img.png", "Parte 1: F2", "anterior"))
+        self.assertEqual(execucao.opcoes_do_arquivo("/a/x | y.png"), ("/a/x | y.png", None, None))
+        pasta = tempfile.mkdtemp()
+        img, aud = os.path.join(pasta, "1.png"), os.path.join(pasta, "1.ogg")
+        for a in (img, aud):
+            open(a, "w").write("x")
+        resposta = f"Aqui:\nENVIAR_ARQUIVO: {img} | legenda: Parte 1\nENVIAR_ARQUIVO: {aud} | responde: {img}\nENVIAR_ARQUIVO: {aud} | responde: anterior"
+        cfg = config.validar_bot({"pasta": pasta, "usuarios_permitidos": [7]})
+        r = execucao.BotRunner("b", cfg, config.carregar_geral(), "t")
+        with mock.patch.object(r.canal, "responder", return_value=[]), \
+                mock.patch.object(r.canal, "enviar_arquivo", side_effect=["m1", "m2", "m3"]) as env:
+            r.enviar_resultado(7, resposta, None, {}, None)
+        self.assertEqual([(c[0][1], c[1]["legenda"], c[1]["responder_a"]) for c in env.call_args_list],
+                         [(img, "Parte 1", None), (aud, None, "m1"), (aud, None, "m2")])
+
     def test_pedido_de_acesso_avisa_o_dono(self):
         from unittest import mock
         from pombo import execucao
@@ -782,8 +801,8 @@ class CanalWhatsApp(unittest.TestCase):
         open(arq, "wb").close()
         original = self.c.wa.enviar_arquivo
 
-        def enviar_e_o_diario_mostra_antes(chat, caminho):
-            mid = original(chat, caminho)
+        def enviar_e_o_diario_mostra_antes(chat, caminho, **kw):
+            mid = original(chat, caminho, **kw)
             self.c.examinar(chat, mid, self.desde)  # o diário mostra o áudio antes de o id voltar
             return mid
         with mock.patch.object(self.c.wa, "enviar_arquivo", side_effect=enviar_e_o_diario_mostra_antes):
@@ -982,6 +1001,72 @@ class CanalWhatsApp(unittest.TestCase):
         self.assertNotIn("outro pedido", h)
         self.r.cfg["whatsapp"]["contexto_mensagens"] = 0
         self.assertEqual(self.c.historico(m), "")
+
+    def test_foto_mandada_antes_de_chamar_o_bot_vai_junto(self):
+        self.montar(meu_numero=False, conversas=["privadas"], gatilho_sempre=False, prefixo="", usuarios=["5531911112222"])
+        ana = "5531911112222@s.whatsapp.net"
+        velha = self.f.chegar(self.store, ana, "", de_mim=False, midia="image", idade_s=7200)
+        self.f.chegar(self.store, ana, "", de_mim=False, midia="image", legenda="a mesa do Zé", idade_s=60)
+        self.f.chegar(self.store, ana, "", de_mim=False, midia="audio", idade_s=50)  # áudio não entra aqui
+        m = self.chegar(ana, "o que acha dessa mesa?", de_mim=False)
+        pasta = tempfile.mkdtemp(prefix="anexos-")
+        ls = self.c.midias_do_contexto(m, pasta)
+        self.assertEqual(len(ls), 1)  # a de 2 h atrás é velha demais
+        self.assertIn("uma foto pouco antes", ls[0])
+        self.assertIn("a mesa do Zé", ls[0])
+        self.assertIn(pasta, ls[0])
+        # citando a foto velha, ela vem (marcada como citada)
+        m2 = self.chegar(ana, "e essa?", de_mim=False, citada=velha)
+        ls2 = self.c.midias_do_contexto(m2, pasta)
+        self.assertTrue(any("na mensagem citada" in l for l in ls2))
+        # foto citada por uma mensagem que foi citada (a cadeia): também vem
+        pedido = self.f.chegar(self.store, ana, "olha essa", de_mim=False, citada=velha, idade_s=30)
+        m3 = self.chegar(ana, "e aí?", de_mim=False, citada=pedido)
+        self.assertTrue(any("na mensagem citada" in l for l in self.c.midias_do_contexto(m3, pasta)))
+        # o que já foi (pendente) não vem de novo
+        self.assertEqual(self.c.midias_do_contexto(m2, pasta, ja={velha}),
+                         [l for l in ls2 if "citada" not in l])
+
+    def test_foto_hd_em_dobro_vira_um_pedido_so(self):
+        # foto em HD: o WhatsApp manda a normal e a HD, com a mesma legenda, ~1 s uma da outra
+        self.montar(meu_numero=False, conversas=["privadas"], gatilho_sempre=False, prefixo="", usuarios=["5531911112222"])
+        ana = "5531911112222@s.whatsapp.net"
+        m = self.chegar(ana, "", de_mim=False, midia="image", legenda="marca aqui no mapa", idade_s=2)
+        self.assertIsNotNone(m)
+        self.assertIsNone(self.chegar(ana, "", de_mim=False, midia="image", legenda="marca aqui no mapa", idade_s=1))
+        # outra legenda, ou a mesma bem depois: é outro pedido
+        self.assertIsNotNone(self.chegar(ana, "", de_mim=False, midia="image", legenda="e aqui?", idade_s=1))
+        self.assertIsNotNone(self.chegar(ana, "", de_mim=False, midia="image", legenda="marca aqui no mapa", idade_s=-60))
+
+    def test_mensagem_agendada(self):
+        import datetime as dt, time as tm
+        from pombo import execucao
+        self.montar()
+        g = self.f.grupo(self.store, "Tropa")
+        amanha = (dt.datetime.now() + dt.timedelta(days=1)).strftime("%Y-%m-%d")
+        resp = (f"Fechado, cobro vocês amanhã!\nAGENDAR: {amanha} 09:00 | Bom dia, tropa! Mandem mensagem pro Paulinho\n"
+                "AGENDAR: 2020-01-01 09:00 | velha")
+        texto = self.r.aplicar_agendamentos(g, resp)
+        self.assertNotIn("AGENDAR", texto)
+        self.assertIn("já passou", texto)
+        lista = self.r.estado.ler()["agendadas"]
+        self.assertEqual(len(lista), 1)
+        self.assertEqual((lista[0]["chat"], lista[0]["texto"]), (g, "Bom dia, tropa! Mandem mensagem pro Paulinho"))
+        self.assertIn(lista[0]["id"], execucao.descrever_agendadas(lista))
+        self.assertEqual(self.r.agendadas_vencidas(), [])  # ainda não deu a hora
+        # deu a hora: sai no grupo e some do estado
+        n = len(self.f.enviadas(self.store))
+        self.r.estado.atualizar(lambda d: d["agendadas"][0].__setitem__("quando", tm.time() - 5))
+        self.r.mandar_agendadas()
+        e = self.f.enviadas(self.store)
+        self.assertEqual(len(e), n + 1)
+        self.assertIn("Paulinho", e[-1]["text"])
+        self.assertEqual(self.r.estado.ler()["agendadas"], [])
+        # desmarcar
+        self.r.aplicar_agendamentos(g, f"AGENDAR: {amanha} 10:00 | outra")
+        i = self.r.estado.ler()["agendadas"][0]["id"]
+        self.r.aplicar_agendamentos(g, f"pronto\nDESAGENDAR: {i}")
+        self.assertEqual(self.r.estado.ler()["agendadas"], [])
 
     def test_audio_transcrito_aparece_no_historico_e_na_citada(self):
         self.montar(meu_numero=False, conversas=["privadas"], gatilho_sempre=False, prefixo="", usuarios=["5531911112222"])
