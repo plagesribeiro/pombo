@@ -1356,6 +1356,19 @@ class NumeroDoBot(unittest.TestCase):
         self.assertEqual(self.w.tirar_mencao("oi @11112222333344, tudo?", {"11112222333344"}), (True, "oi tudo?"))
         self.assertEqual(self.w.tirar_mencao("fala com @5531900000000", {"5531977776666"}), (False, "fala com @5531900000000"))
 
+    def test_marcar_pessoas(self):
+        ps = [{"telefone": "553186590220", "lid": "78022476619828", "nome": "Picles"},
+              {"telefone": "5511988772270", "lid": "", "nome": "Tiago Antunes"},
+              {"telefone": "553199990001", "lid": "111", "nome": "Pedro"},
+              {"telefone": "553199990002", "lid": "222", "nome": "Pedro"}]
+        texto, marcados = self.w.marcar_pessoas("_@5531986590220 @Tiago  Antunes @Pedro_ a@553186590220 @Picles2", ps)
+        self.assertEqual(texto, "_@78022476619828 @5511988772270 @Pedro_ a@553186590220 @Picles2")
+        self.assertEqual(marcados, ["78022476619828@lid", "5511988772270@s.whatsapp.net"])
+        self.assertEqual(self.w.marcar_pessoas("@Picles e @picles", ps), ("@78022476619828 e @78022476619828",
+                                                                            ["78022476619828@lid"]))
+        self.assertEqual(self.w.marcar_pessoas("sem marca @99999999", ps), ("sem marca @99999999", []))
+        self.assertEqual(self.w.marcar_pessoas("@Picles", []), ("@Picles", []))
+
     def test_no_grupo_marcando_o_pombo(self):
         dono = "553188887777@s.whatsapp.net"  # chega sem o 9, e o liberado foi escrito com o 9
         m = self.chegar(self.bot_r, self.dobot, self.grupo, "@5531977776666 qual o prazo da ICEIS?", de_mim=False,

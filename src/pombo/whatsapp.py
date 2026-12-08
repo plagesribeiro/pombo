@@ -169,6 +169,54 @@ def tirar_mencao(texto, ids):
     return bool(achou), re.sub(r"[ \t]{2,}", " ", novo).strip(" \t,:;")
 
 
+def _indice_de_pessoas(pessoas):
+    """{número ou LID (só dígitos): (dígitos que vão no texto, JID para --mention)}. Grupo no modo LID marca pelo LID."""
+    idx = {}
+    for p in pessoas or []:
+        tel, lid = p.get("telefone") or "", p.get("lid") or ""
+        alvo = (lid, f"{lid}@lid") if lid else (tel, f"{tel}@s.whatsapp.net") if tel else None
+        if not alvo:
+            continue
+        for chave in (variantes(tel) if tel else set()) | ({lid} if lid else set()):
+            idx[chave] = alvo
+    return idx
+
+
+def marcar_pessoas(texto, pessoas):
+    """('oi @553186590220 e @Picles', [{'telefone': '553186590220', 'lid': '780224', 'nome': 'Picles'}]) ->
+    ('oi @780224 e @780224', ['780224@lid']). No WhatsApp, marcar de verdade é pôr @ e o número (ou o LID) no texto
+    e mandar a lista de marcados junto; só '@Nome' fica como texto. Aceita o número com ou sem o 9, o LID e o nome
+    exato de quem está no grupo (nome repetido no grupo não marca)."""
+    idx = _indice_de_pessoas(pessoas)
+    if not idx or "@" not in (texto or ""):
+        return texto, []
+    marcados = []
+
+    def marca(alvo):
+        if alvo[1] not in marcados:
+            marcados.append(alvo[1])
+        return "@" + alvo[0]
+
+    def por_numero(m):
+        alvo = idx.get(m.group(1))
+        return marca(alvo) if alvo else m.group(0)
+    texto = re.sub(r"(?<![^\W_])(?<!@)@\+?(\d{6,20})(?!\d)", por_numero, texto)
+    nomes = {}
+    for p in pessoas:
+        nome = " ".join((p.get("nome") or "").split())
+        if len(nome) >= 2 and not nome.isdigit():
+            nomes.setdefault(nome.lower(), []).append(p)
+    for chave in sorted(nomes, key=len, reverse=True):
+        if len(nomes[chave]) != 1:
+            continue
+        p = nomes[chave][0]
+        alvo = idx.get(p.get("lid") or "") or idx.get(p.get("telefone") or "")
+        if alvo:
+            texto = re.sub(r"(?<![^\W_])(?<!@)@" + re.escape(chave).replace("\\ ", r"\s+") + r"(?![^\W_])",
+                           lambda m, a=alvo: marca(a), texto, flags=re.I)
+    return texto, marcados
+
+
 def chave_do_store(conta, pasta):
     return f"{conta or ''}|{os.path.abspath(os.path.expanduser(pasta)) if pasta else ''}"
 
@@ -386,10 +434,23 @@ class Wacli:
 
     # ---- escrita
 
-    def enviar_texto(self, chat, texto, responder_a=None, a_si=False):
+    def enviar_texto(self, chat, texto, responder_a=None, a_si=False, mencoes=()):
         args = ["send", "text", "--to", chat, "--message", texto, "--no-preview"]
         if a_si:
             args.append("--allow-self")
+        for j in mencoes or ():
+            args += ["--mention", j]
+        if mencoes:
+            try:
+                return self._enviar_texto(args, responder_a)
+            except ErroWhatsApp as e:
+                if "mention" not in str(e).lower() and "unknown flag" not in str(e).lower():
+                    raise
+                self.log(f"não deu para marcar as pessoas ({e}); mandando sem marcar")
+                args = [a for i, a in enumerate(args) if a != "--mention" and (i == 0 or args[i - 1] != "--mention")]
+        return self._enviar_texto(args, responder_a)
+
+    def _enviar_texto(self, args, responder_a):
         if responder_a:
             try:
                 return self._enviado(self.rodar(args + ["--reply-to", responder_a], timeout=150))
@@ -417,6 +478,24 @@ class Wacli:
                     raise
                 self.log(f"não deu para citar a mensagem ({e}); mandando sem citar")
         return self.rodar(args, timeout=600).get("id")
+
+    def pessoas_do_grupo(self, chat):
+        """[{'telefone', 'lid', 'nome'}] de quem está no grupo (retrato local do wacli, atualizado pelo sync)."""
+        ps = self.rodar(["groups", "participants", "list", "--jid", chat], ler=True, timeout=60)
+        jids = [p.get("user_jid") for p in ps or [] if isinstance(p, dict) and p.get("user_jid")]
+        if not jids:
+            return []
+        rs = self.rodar(["contacts", "resolve", *jids], ler=True, timeout=60)
+        pessoas = []
+        for r in rs or []:
+            if not isinstance(r, dict):
+                continue
+            jid = str(r.get("jid") or "")
+            tel = numero(r.get("phone") or ("" if jid.endswith("@lid") else jid))
+            lid = numero(r.get("lid") or (jid if jid.endswith("@lid") else ""))
+            if tel or lid:
+                pessoas.append({"telefone": tel, "lid": lid, "nome": (r.get("name") or "").strip()})
+        return pessoas
 
     def reagir(self, chat, mid, emoji, remetente=None):
         args = ["send", "react", "--to", chat, "--id", mid, "--reaction", emoji]
@@ -1010,6 +1089,7 @@ class CanalWhatsApp:
         self._midia_em_envio = {}  # conversa -> quantos arquivos/áudios o bot está mandando nela agora
         self._fotos_recentes = {}  # (conversa, quem, legenda) -> (quando, id): a foto HD que o WhatsApp manda em dobro
         self._grupos_meus = {}     # grupo -> (quando conferiu, só você está nele?)
+        self._pessoas = {}         # grupo -> (quando buscou, [{'telefone', 'lid', 'nome'}]) para marcar quem está nele
         self._a_concluir = {}      # mensagem -> Reacao que espera a resposta sair para tirar a reação
         self._na_fila = {}         # mensagem -> "⏳" (esperou na fila: a reação sai junto no fim)
         self._estado_cache = (0.0, {})
@@ -1173,12 +1253,12 @@ class CanalWhatsApp:
         prefixo = self.cfg().get("prefixo") or ""
         ids = []
         for i, p in enumerate(pedacos(texto, 3500)):
-            corpo = prefixo + para_whatsapp(p)
+            corpo, mencoes = marcar_pessoas(prefixo + para_whatsapp(p), self.pessoas(chat))
             with self._trava:
                 self._pendentes.add(corpo.strip())
             try:
                 a_si = self.eh_eu(chat)
-                mid = self.wa.enviar_texto(chat, corpo, responder_a if i == 0 else None, a_si=a_si)
+                mid = self.wa.enviar_texto(chat, corpo, responder_a if i == 0 else None, a_si=a_si, mencoes=mencoes)
                 self.anotar_enviada(mid)
                 ids.append(mid)
                 if a_si and self.wa.ultimo_destino.endswith("@lid"):
@@ -1189,6 +1269,23 @@ class CanalWhatsApp:
                 with self._trava:
                     self._pendentes.discard(corpo.strip())
         return ids
+
+    def pessoas(self, chat):
+        """Quem está no grupo (para marcar), guardado por 10 min. Fora de grupo, ou se o wacli falhar, []."""
+        if tipo_de_conversa(chat) != "grupo":
+            return []
+        with self._trava:
+            antes = self._pessoas.get(chat)
+        if antes and time.time() - antes[0] < 600:
+            return antes[1]
+        try:
+            lista = self.wa.pessoas_do_grupo(chat)
+        except ErroWhatsApp as e:
+            self.r.log(f"não consegui ver quem está no grupo ({e})")
+            lista = antes[1] if antes else []
+        with self._trava:
+            self._pessoas[chat] = (time.time(), lista)
+        return lista
 
     def _concluir(self, mid):
         reacao = self._a_concluir.pop(mid, None)
@@ -1860,13 +1957,26 @@ class CanalWhatsApp:
             return dono
         return (x.get("SenderName") or "").strip() or "+" + numero(remetente)
 
+    def _nomes_nas_marcacoes(self, texto, chat):
+        """No contexto, '@78022476619828' (como o WhatsApp guarda uma marcação) vira '@Picles'."""
+        if "@" not in (texto or "") or tipo_de_conversa(chat) != "grupo":
+            return texto
+        nomes = {}
+        for p in self.pessoas(chat):
+            nome = "você (bot)" if p.get("telefone") == self.meu_numero or (
+                self.meu_lid and p.get("lid") == self.meu_lid) else p.get("nome") or "+" + (p.get("telefone") or "")
+            for chave in (variantes(p["telefone"]) if p.get("telefone") else set()) | {p.get("lid") or ""}:
+                if chave:
+                    nomes[chave] = nome
+        return re.sub(r"(?<![^\W_])(?<!@)@(\d{6,20})(?!\d)", lambda m: "@" + nomes.get(m.group(1), m.group(1)), texto)
+
     def _linha(self, x, limite=CONTEXTO_POR_MENSAGEM, marca=""):
         midia = (x.get("MediaType") or "").lower()
         rotulo = {"audio": "[áudio]", "image": "[foto]", "sticker": "[figurinha]", "video": "[vídeo]", "gif": "[gif]",
                   "ptv": "[vídeo]"}.get(midia, f"[arquivo {x.get('Filename') or midia}]" if midia else "")
         if rotulo == "[áudio]" and self._transcricao(x):
             rotulo = "[áudio, transcrito]"
-        t = self._texto_inteiro(x).replace("\n", " ")
+        t = self._nomes_nas_marcacoes(self._texto_inteiro(x), x.get("ChatJID") or "").replace("\n", " ")
         if len(t) > limite:
             t = t[:limite].rstrip() + "…"
         t = " ".join(p for p in (rotulo, t) if p)
@@ -1946,8 +2056,9 @@ class CanalWhatsApp:
         mensagem cita uma mensagem antiga (fora dessa janela), vão também algumas em volta dela."""
         n = self.cfg().get("contexto_mensagens") or 0
         chat, mid = m.get("chat"), m.get("id")
+        quem_esta = self._quem_esta_no_grupo(chat) if chat else ""
         if not n or not chat or not mid:
-            return ""
+            return quem_esta
         # as de depois desta: só as respostas do bot (outras mensagens suas são pedidos que ainda vão rodar)
         msgs = self._mensagens_em_volta(chat, mid, n, 10)
         ids = [x.get("MsgID") for x in msgs]
@@ -1966,7 +2077,24 @@ class CanalWhatsApp:
             ls = [l for l in ls if l]
             if ls:
                 partes.append("A mensagem citada é antiga; as mensagens em volta dela (→ marca a citada):\n" + "\n".join(ls))
+        if quem_esta:
+            partes.append(quem_esta)
         return "\n\n".join(partes)
+
+    def _quem_esta_no_grupo(self, chat):
+        """A lista de quem está no grupo, com o @ de cada um, para o Claude marcar as pessoas de verdade."""
+        linhas = []
+        for p in self.pessoas(chat):
+            tel = p.get("telefone") or ""
+            if not tel or tel == self.meu_numero or (self.meu_lid and p.get("lid") == self.meu_lid):
+                continue
+            linhas.append(f"- {p.get('nome') or 'sem nome'}: @{tel}")
+        if not linhas:
+            return ""
+        return ("Quem está neste grupo. Para marcar alguém de verdade (o nome fica azul e a pessoa é notificada), "
+                "escreva @ e o número dela, colado, como na lista (ex.: @5531999990000): o WhatsApp mostra o nome no "
+                "lugar do número. Escrever só \"@Nome\" não marca. Marque só quando fizer sentido (cobrar, chamar "
+                "alguém), sem formatação em volta do @:\n" + "\n".join(sorted(linhas, key=str.lower)))
 
 
 # ---------------------------------------------------------------- vários computadores no mesmo WhatsApp
