@@ -126,6 +126,8 @@ def rota(servico, metodo, caminho, q, corpo):
         return config.salvar_geral(g)
     if p[:1] == ["whatsapp"]:
         return rota_whatsapp(metodo, p[1:], q, corpo)
+    if p[:1] == ["entradas"]:
+        return rota_entradas(servico, metodo, p[1:], corpo)
     if p == ["bots"] and metodo == "POST":
         return criar_bot(corpo)
     if len(p) >= 2 and p[0] == "bots":
@@ -308,6 +310,69 @@ def rota_whatsapp(metodo, p, q, corpo):
                 raise Erro(409, f"o +{atual['telefone']} já está pareado aqui. Para parear de novo, marque "
                                 "\"Desfazer o pareamento atual antes\"")
             return whatsapp.parear(wa, telefone, de_novo=bool(corpo.get("de_novo"))).resumo()
+    raise Erro(404, "não encontrado")
+
+
+def rota_entradas(servico, metodo, p, corpo):
+    """Entradas de webhook (entradas.py). A URL inteira (que tem o token) e o segredo só saem por POST, a pedido."""
+    from . import entradas
+    geral = config.carregar_geral()
+    if p == [] and metodo == "GET":
+        sit = servico.entradas.situacao() if servico and servico.entradas else entradas.situacao_em_disco()
+        lista = []
+        for eid, e in config.carregar_entradas().items():
+            url = config.url_da_entrada(eid, geral)
+            lista.append({"id": eid, "cfg": {k: v for k, v in e.items() if not k.startswith("_")},
+                          "erro": e.get("_erro") or "", "url_curta": url[:url.rfind("/") + 5] + "…" if url else "",
+                          "assinada": bool(config.segredo_da_entrada(eid)["segredo"]),
+                          "na_fila": sit["fila"].get(eid, 0), "ultima": sit["ultimas"].get(eid) or {}})
+        return {"entradas": lista, "entradas_url": geral.get("entradas_url") or "",
+                "entradas_porta": geral.get("entradas_porta"), "modos": config.MODOS_ENTRADA,
+                "receptor": bool(sit.get("porta")) if servico and servico.entradas else None,
+                "padrao": config.ENTRADA_PADRAO}
+    if p == [] and metodo == "POST":
+        eid = (corpo.get("id") or config.gerar_id(corpo.get("nome") or "")).strip()
+        if eid in config.carregar_entradas():
+            raise Erro(409, f'já existe a entrada "{eid}"')
+        cfg = {k: v for k, v in corpo.items() if k in config.ENTRADA_PADRAO}
+        config.salvar_entrada(eid, cfg)
+        return {"id": eid, "url": config.url_da_entrada(eid, geral)}
+    if not p or p[0] not in config.carregar_entradas():
+        raise Erro(404, "não existe essa entrada")
+    eid, resto = p[0], p[1:]
+    if not resto and metodo == "PUT":
+        cfg = corpo.get("cfg")
+        if not isinstance(cfg, dict):
+            raise Erro(400, "faltou cfg")
+        return {"cfg": config.salvar_entrada(eid, cfg)}
+    if not resto and metodo == "DELETE":
+        config.remover_entrada(eid)
+        return {"ok": True}
+    if resto == ["url"] and metodo == "POST":
+        return {"url": config.url_da_entrada(eid, geral)}
+    if resto == ["segredo"] and metodo == "POST":
+        if corpo.get("novo_token"):
+            config.gravar_segredo_entrada(eid, None, novo_token=True)
+            return {"url": config.url_da_entrada(eid, geral)}
+        if corpo.get("tirar"):
+            config.gravar_segredo_entrada(eid, "")
+            return {"ok": True}
+        if corpo.get("gerar"):
+            import secrets
+            novo = "whsec_" + secrets.token_urlsafe(32)
+            config.gravar_segredo_entrada(eid, novo)
+            return {"segredo": novo}  # aparece uma vez, para colar no remetente
+        segredo = corpo.get("segredo")
+        if not isinstance(segredo, str) or not segredo.strip():
+            raise Erro(400, "faltou o segredo")
+        config.gravar_segredo_entrada(eid, segredo)
+        return {"ok": True}
+    if resto == ["testar"] and metodo == "POST":
+        ent = _precisa(servico).entradas
+        if not ent:
+            raise Erro(409, "o serviço ainda não ligou as entradas")
+        ent.enfileirar_teste(eid, str(corpo.get("texto") or ""))
+        return {"ok": True}
     raise Erro(404, "não encontrado")
 
 

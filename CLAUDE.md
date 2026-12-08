@@ -21,6 +21,11 @@ Notas da sua instalação (máquinas, pendências) ficam no `CLAUDE.local.md`, q
 - `src/pombo/servico.py`: liga/desliga bots conforme os arquivos (recarrega a cada 2 s) e o agendador (a cada 20 s).
 - `src/pombo/rotinas.py`: quando uma rotina deve rodar (funções puras, testadas).
 - `src/pombo/painel.py` + `painel.html`: painel web (127.0.0.1) e a API que ele usa.
+- `src/pombo/entradas.py`: entradas de webhook. Um receptor HTTP **separado do painel** (127.0.0.1:47941, só
+  `POST /entrada/<token>`; é o único que pode ir para a internet, por túnel ou Funnel), assinatura HMAC, fila em disco
+  (`estado/_entradas.json`, com dedupe pelo `id`) e entrega pelo bot (`direto`: o texto como está, com
+  `responder(..., formatar=False)`; `bot`: `BotRunner.processar_entrada`). Configuração em `entradas.json`
+  (`config.validar_entrada`) e o token/segredo em `segredos-entradas.json`.
 - `src/pombo/cli.py`: linha de comando. `src/pombo/instalar.py`: systemd/launchd/Windows, comando no PATH, Tailscale e skill.
 - `src/pombo/atualizar.py`: `pombo atualizar` (git pull + aviso em `atualizacao.json`); o serviço reinicia a si mesmo
   quando nenhum bot está ocupado (`os.execv`; no Windows sai com código 75 e a tarefa religa) e avisa no Telegram.
@@ -42,7 +47,8 @@ Notas da sua instalação (máquinas, pendências) ficam no `CLAUDE.local.md`, q
 - Canal novo: implemente a mesma interface do `CanalTelegram` (ouvir, responder, aviso, enviar_arquivo, andamento,
   baixar, chat_do_dono, eh_dono, parar) e registre em `execucao.criar_canal` e `config.CANAIS`.
 - Toda mudança de configuração passa por `config.validar_bot`, que dá mensagem clara em português.
-- Painel: só 127.0.0.1, confere o `Host` e exige o cabeçalho `X-Pombo: 1` em toda mudança.
+- Painel: só 127.0.0.1, confere o `Host` e exige o cabeçalho `X-Pombo: 1` em toda mudança. Nunca publique o painel
+  na internet: o que vai para fora é só o receptor das entradas (`entradas.py`).
 - Textos para o usuário em português simples (painel, Telegram, erros).
 - Nada pessoal no repositório (nomes, IDs, endereços, caminhos de máquinas): exemplos genéricos ("Ana", "~/trabalho").
 - Mudou algo? Rode os testes:

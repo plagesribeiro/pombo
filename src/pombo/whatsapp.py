@@ -1247,18 +1247,19 @@ class CanalWhatsApp:
 
     # ---- mandar
 
-    def responder(self, chat, texto, responder_a=None, silencioso=False):
-        return self._enviar(chat, texto, responder_a, concluir=True)
+    def responder(self, chat, texto, responder_a=None, silencioso=False, formatar=True):
+        """formatar=False: o texto já vem no formato do WhatsApp (*negrito*), como numa entrada de webhook."""
+        return self._enviar(chat, texto, responder_a, concluir=True, formatar=formatar)
 
     def intermediaria(self, chat, texto, responder_a=None):
         """Um aviso no meio do trabalho: cita o pedido, mas a reação de "trabalhando" continua."""
         return self._enviar(chat, texto, responder_a, concluir=False)
 
-    def _enviar(self, chat, texto, responder_a, concluir):
+    def _enviar(self, chat, texto, responder_a, concluir, formatar=True):
         prefixo = self.cfg().get("prefixo") or ""
         ids = []
         for i, p in enumerate(pedacos(texto, 3500)):
-            corpo, mencoes = marcar_pessoas(prefixo + para_whatsapp(p), self.pessoas(chat))
+            corpo, mencoes = marcar_pessoas(prefixo + (para_whatsapp(p) if formatar else p), self.pessoas(chat))
             with self._trava:
                 self._pendentes.add(corpo.strip())
             try:

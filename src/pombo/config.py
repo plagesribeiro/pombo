@@ -11,6 +11,8 @@ Tudo fica numa pasta de configuração por máquina (fora de qualquer repositór
   logs/<id>.log         log de cada bot (logs/geral.log para o serviço)
   anexos/<id>/          fotos, áudios e arquivos recebidos
   mcp/<id>.json         MCPs extras do bot, gerado a partir do bots/<id>.json
+  entradas.json         entradas de webhook (POST /entrada/<token> -> uma conversa de um bot), sem segredos
+  segredos-entradas.json  o token da URL e o segredo HMAC de cada entrada (permissão só do usuário)
 """
 import copy
 import json
@@ -23,6 +25,7 @@ import threading
 
 APP = "pombo"
 PORTA_PAINEL = 47940
+PORTA_ENTRADAS = 47941
 
 DIAS = ["seg", "ter", "qua", "qui", "sex", "sab", "dom"]
 PERMISSOES = {
@@ -47,6 +50,10 @@ GERAL_PADRAO = {
     # painéis do Pombo nos outros computadores com o mesmo WhatsApp (ex.: "https://mac.sua-tailnet.ts.net:10004"):
     # a pasta padrão daqui deixa para eles as conversas que os bots de lá pegaram pelo nome (veja whatsapp.py)
     "outros_computadores": [],
+    # entradas de webhook (veja entradas.py): porta do receptor, só em 127.0.0.1 (0 = desligado), e o endereço
+    # público que chega nele (um túnel ou o Tailscale Funnel), usado só para mostrar a URL de cada entrada
+    "entradas_porta": PORTA_ENTRADAS,
+    "entradas_url": "",
 }
 
 BOT_PADRAO = {
@@ -126,6 +133,29 @@ ROTINA_PADRAO = {
     "checar": [],
     "modelo": "",                   # vazio = o do bot
     "esforco": "",                  # vazio = o do bot
+}
+
+# Entrada de webhook: POST /entrada/<token> entrega numa conversa de um bot (veja entradas.py). O token da URL e o
+# segredo HMAC ficam em segredos-entradas.json, nunca aqui.
+ENTRADA_PADRAO = {
+    "nome": "",
+    "ativa": True,
+    "bot": "",
+    "conversa": "",                 # WhatsApp: JID do grupo (1203...@g.us) ou número; Telegram: o ID do chat
+    "modo": "direto",               # "direto": manda o campo de texto como está; "bot": o bot recebe o JSON e responde
+    "prompt": "",                   # modo bot: o que fazer com o que chegou (vazio = um resumo curto para a conversa)
+    "campo_texto": "texto",         # modo direto: o campo do JSON com a mensagem pronta
+    "campo_id": "id",               # o campo do JSON que identifica a entrega (repetida = ignorada)
+    "mencoes": {},                  # {"Ana": "5531999990000"}: @Ana (ou @Ana Souza) marca a pessoa, se ela estiver no grupo
+    # cabeçalhos da assinatura (só valem com segredo): hex = HMAC-SHA256(segredo, timestamp + "." + corpo), mandado
+    # como "sha256=<hex>". Sem cabeçalho de timestamp, assina só o corpo. O padrão é o formato do app Meu Ninho
+    "assinatura_header": "X-Ninho-Signature",
+    "timestamp_header": "X-Ninho-Timestamp",
+    "tolerancia_s": 300,            # timestamp mais velho (ou mais novo) que isso é recusado
+}
+MODOS_ENTRADA = {
+    "direto": "manda o texto que chegou (campo_texto) como está, marcando as pessoas",
+    "bot": "o bot recebe o JSON (como uma rotina) e manda a resposta dele",
 }
 
 ID_VALIDO = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
@@ -224,6 +254,16 @@ def salvar_geral(g):
     if not isinstance(limpo["hosts_permitidos"], list):
         raise ErroConfig("hosts_permitidos precisa ser uma lista")
     limpo["outros_computadores"] = validar_outros_computadores(limpo["outros_computadores"])
+    try:
+        limpo["entradas_porta"] = int(limpo["entradas_porta"] or 0)
+        if not 0 <= limpo["entradas_porta"] <= 65535:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ErroConfig("entradas_porta precisa ser um número de porta (0 desliga as entradas)")
+    u = str(limpo["entradas_url"] or "").strip().rstrip("/")
+    if u and not re.match(r"^https?://[^/\s]+(/[^\s]*)?$", u):
+        raise ErroConfig('entradas_url é o endereço público que chega no receptor, como "https://pombo.seu-dominio.com"')
+    limpo["entradas_url"] = u
     gravar_json(caminho("geral.json"), limpo)
     return limpo
 
@@ -631,6 +671,176 @@ def remover_bot(bot_id):
     seg = ler_json(caminho("segredos.json"), {})
     if seg.pop(bot_id, None) is not None:
         gravar_json(caminho("segredos.json"), seg, privado=True)
+
+
+# ---------------------------------------------------------------- entradas de webhook
+
+def arq_entradas():
+    return caminho("entradas.json")
+
+
+def arq_segredos_entradas():
+    return caminho("segredos-entradas.json")
+
+
+def carregar_entradas():
+    """{id: entrada completa}. Uma entrada com erro vem com "_erro" (o receptor a ignora)."""
+    bruto = ler_json(arq_entradas(), {})
+    saida = {}
+    for eid, e in (bruto.items() if isinstance(bruto, dict) else []):
+        if not isinstance(e, dict):
+            continue
+        try:
+            saida[eid] = validar_entrada(e, eid)
+        except ErroConfig as erro:
+            saida[eid] = {**ENTRADA_PADRAO, **e, "_erro": str(erro)}
+    return saida
+
+
+def validar_entrada(e, eid="", conferir_bot=True):
+    """Confere e normaliza uma entrada. Levanta ErroConfig com uma mensagem clara."""
+    if not isinstance(e, dict):
+        raise ErroConfig("a entrada precisa ser um objeto JSON")
+    e = {**copy.deepcopy(ENTRADA_PADRAO), **{k: v for k, v in e.items() if not k.startswith("_") and k != "id"}}
+    desconhecidos = set(e) - set(ENTRADA_PADRAO)
+    if desconhecidos:
+        raise ErroConfig(f"campo de entrada desconhecido: {', '.join(sorted(desconhecidos))}. "
+                         f"Campos: {', '.join(ENTRADA_PADRAO)}")
+    if eid and not ID_VALIDO.match(eid):
+        raise ErroConfig(f'id de entrada inválido: "{eid}" (use letras minúsculas, números e hífen)')
+    if not e["nome"]:
+        e["nome"] = eid
+    e["ativa"] = bool(e["ativa"])
+    if e["modo"] not in MODOS_ENTRADA:
+        raise ErroConfig(f'modo precisa ser "direto" ({MODOS_ENTRADA["direto"]}) ou "bot" ({MODOS_ENTRADA["bot"]})')
+    for campo in ("bot", "nome", "prompt", "campo_texto", "campo_id", "assinatura_header", "timestamp_header"):
+        if not isinstance(e[campo], str):
+            raise ErroConfig(f"{campo} precisa ser um texto")
+        e[campo] = e[campo].strip()
+    if not e["bot"]:
+        raise ErroConfig("faltou o bot que entrega a mensagem (bot)")
+    canal = "telegram"
+    if conferir_bot:
+        if not existe(e["bot"]):
+            raise ErroConfig(f'não existe bot "{e["bot"]}". Bots: {", ".join(listar_ids()) or "nenhum"}')
+        canal = (ler_json(arq_bot(e["bot"]), {}) or {}).get("canal") or "telegram"
+    conversa = str(e["conversa"] if e["conversa"] is not None else "").strip()
+    if not conversa:
+        raise ErroConfig("faltou a conversa (o grupo do WhatsApp, como 1203...@g.us, ou o ID do chat do Telegram)")
+    if canal == "whatsapp":
+        e["conversa"] = id_de_conversa(conversa)
+    elif conferir_bot:
+        try:
+            e["conversa"] = int(conversa)
+        except ValueError:
+            raise ErroConfig(f'"{conversa}" não é o ID de um chat do Telegram (um número, como 123456789 ou -100...)')
+    else:
+        e["conversa"] = conversa
+    if not e["campo_texto"]:
+        raise ErroConfig("campo_texto não pode ficar vazio (o padrão é \"texto\")")
+    for campo in ("assinatura_header", "timestamp_header"):
+        if e[campo] and not re.match(r"^[A-Za-z0-9-]{1,80}$", e[campo]):
+            raise ErroConfig(f"{campo} precisa ser o nome de um cabeçalho HTTP (letras, números e hífen)")
+    if not e["assinatura_header"]:
+        raise ErroConfig("assinatura_header não pode ficar vazio (o padrão é X-Ninho-Signature)")
+    try:
+        if isinstance(e["tolerancia_s"], bool):
+            raise ValueError
+        e["tolerancia_s"] = int(e["tolerancia_s"])
+        if not 10 <= e["tolerancia_s"] <= 86400:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ErroConfig("tolerancia_s precisa ser um número de segundos de 10 a 86400")
+    e["mencoes"] = validar_mencoes(e["mencoes"])
+    return e
+
+
+def validar_mencoes(m):
+    """{"Ana": "+55 31 99999-0000"} ou ["Ana=5531...", ...] -> {"Ana": "5531999990000"}."""
+    if isinstance(m, str):
+        m = [x for x in re.split(r"[,;\n]+", m) if x.strip()]
+    if isinstance(m, list):
+        par = {}
+        for x in m:
+            if "=" not in str(x):
+                raise ErroConfig(f'menção fica assim: Nome=5531999990000 (recebi "{x}")')
+            nome, num = str(x).split("=", 1)
+            par[nome] = num
+        m = par
+    if not isinstance(m, dict):
+        raise ErroConfig('mencoes precisa ser um objeto, como {"Ana": "5531999990000"}')
+    limpo = {}
+    for nome, num in m.items():
+        nome = " ".join(str(nome).replace("@", " ").split())
+        if not nome:
+            raise ErroConfig("um nome em mencoes ficou vazio")
+        if nome.lower() in {k.lower() for k in limpo}:
+            raise ErroConfig(f'o nome "{nome}" aparece duas vezes em mencoes')
+        limpo[nome] = normalizar_numero(num)
+    return limpo
+
+
+def salvar_entrada(eid, e):
+    """Grava a entrada (validada) e garante que ela tenha um token. Devolve a entrada."""
+    if not ID_VALIDO.match(eid or ""):
+        raise ErroConfig(f'id de entrada inválido: "{eid}". Use letras minúsculas, números e hífen (ex.: avisos-da-casa)')
+    e = validar_entrada(e, eid)
+    tudo = ler_json(arq_entradas(), {})
+    tudo = tudo if isinstance(tudo, dict) else {}
+    tudo[eid] = e
+    gravar_json(arq_entradas(), tudo)
+    segredo_da_entrada(eid, criar=True)
+    return e
+
+
+def remover_entrada(eid):
+    tudo = ler_json(arq_entradas(), {})
+    if not isinstance(tudo, dict) or eid not in tudo:
+        raise ErroConfig(f'não existe a entrada "{eid}"')
+    tudo.pop(eid)
+    gravar_json(arq_entradas(), tudo)
+    seg = ler_json(arq_segredos_entradas(), {})
+    if isinstance(seg, dict) and seg.pop(eid, None) is not None:
+        gravar_json(arq_segredos_entradas(), seg, privado=True)
+
+
+def segredo_da_entrada(eid, criar=False):
+    """{"token": ..., "segredo": ...} da entrada. criar: gera o token da URL se ainda não houver."""
+    seg = ler_json(arq_segredos_entradas(), {})
+    seg = seg if isinstance(seg, dict) else {}
+    s = seg.get(eid) if isinstance(seg.get(eid), dict) else {}
+    if criar and not s.get("token"):
+        import secrets
+        s = {**s, "token": secrets.token_urlsafe(24)}
+        seg[eid] = s
+        gravar_json(arq_segredos_entradas(), seg, privado=True)
+    return {"token": s.get("token") or "", "segredo": s.get("segredo") or ""}
+
+
+def gravar_segredo_entrada(eid, segredo=None, novo_token=False):
+    """segredo: texto (grava), "" (tira a assinatura) ou None (não mexe). novo_token: troca a URL."""
+    seg = ler_json(arq_segredos_entradas(), {})
+    seg = seg if isinstance(seg, dict) else {}
+    s = dict(seg.get(eid) if isinstance(seg.get(eid), dict) else {})
+    if segredo is not None:
+        segredo = segredo.strip()
+        if segredo and len(segredo) < 16:
+            raise ErroConfig("o segredo é curto demais (pelo menos 16 caracteres)")
+        s["segredo"] = segredo
+    if novo_token or not s.get("token"):
+        import secrets
+        s["token"] = secrets.token_urlsafe(24)
+    seg[eid] = s
+    gravar_json(arq_segredos_entradas(), seg, privado=True)
+
+
+def url_da_entrada(eid, geral=None):
+    geral = geral or carregar_geral()
+    token = segredo_da_entrada(eid)["token"]
+    if not token:
+        return ""
+    base_url = (geral.get("entradas_url") or "").strip().rstrip("/") or f"http://127.0.0.1:{geral.get('entradas_porta')}"
+    return f"{base_url}/entrada/{token}"
 
 
 def gerar_id(texto):

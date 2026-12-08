@@ -149,6 +149,26 @@ details.card[open] > summary::after{content:" ▾"}
       <div id="zp-status"></div>
       <p class="hint">Pede só 3 dias de histórico: o Pombo não precisa de mais, e o histórico inteiro pesa no celular.</p>
     </details>
+    <details class="card" id="ent">
+      <summary>Entradas (webhooks)</summary>
+      <p class="hint">Um sistema de fora manda um POST para a URL da entrada e o texto chega na conversa de um bot. Só <code>/entrada/…</code> fica na internet (por um túnel); o painel, não.</p>
+      <div id="ent-lista"><p class="hint">Carregando…</p></div>
+      <div id="ent-form" class="zap-grupos">
+        <b id="ent-titulo">Nova entrada</b>
+        <label class="f"><span class="l">Id</span><input type="text" id="en-id" placeholder="avisos-da-casa"></label>
+        <label class="f"><span class="l">Nome</span><input type="text" id="en-nome" placeholder="Avisos da casa"></label>
+        <label class="f"><span class="l">Bot</span><select id="en-bot"></select></label>
+        <label class="f"><span class="l">Conversa</span><input type="text" id="en-conversa" placeholder="1203...@g.us ou ID do chat do Telegram"><span>WhatsApp: o JID do grupo (veja na página do bot). Telegram: o ID do chat.</span></label>
+        <label class="f"><span class="l">Modo</span><select id="en-modo"><option value="direto">direto: manda o texto como chegou</option><option value="bot">bot: o bot lê o JSON e responde</option></select></label>
+        <label class="f" id="en-prompt-box" hidden><span class="l">O que o bot faz com o que chegar</span><textarea id="en-prompt" placeholder="Transforme isso numa mensagem curta para a conversa."></textarea></label>
+        <label class="f"><span class="l">Menções (uma por linha)</span><textarea class="code" id="en-mencoes" placeholder="Ana=5531999990000"></textarea><span>@Ana no texto marca a pessoa, se ela estiver no grupo; senão fica só o nome.</span></label>
+        <label class="f"><span class="l">Cabeçalho da assinatura</span><input type="text" id="en-hassin"></label>
+        <label class="f"><span class="l">Cabeçalho do timestamp (vazio = assina só o corpo)</span><input type="text" id="en-hts"></label>
+        <div class="linha"><button class="btn pri" id="en-salvar">Criar entrada</button><button class="btn" id="en-cancelar" hidden>Cancelar</button></div>
+        <span class="erro-txt" id="en-erro"></span>
+      </div>
+      <p class="hint" id="ent-pub"></p>
+    </details>
     <details class="card" id="maquina">
       <summary>Este computador</summary>
       <label class="f"><span class="l">Nome do computador</span><input type="text" id="g-maq"></label>
@@ -735,6 +755,93 @@ async function salvar() {
     await atualizar(); desenharBot();
   } catch (e) { $("#barra-msg").innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
 }
+
+// ---------------------------------------------------------------- entradas de webhook
+
+let ENT = null, ENT_EDITANDO = null;
+async function carregarEntradas() {
+  try { ENT = await api("GET", "/api/entradas"); } catch (e) { $("#ent-lista").innerHTML = `<p class="erro-txt">${esc(e.message)}</p>`; return; }
+  $("#ent-lista").innerHTML = ENT.entradas.map(x => {
+    const c = x.cfg, u = x.ultima || {};
+    return `<div class="zap-num">
+      <div><b>${esc(c.nome || x.id)}</b> <span class="pill ${x.erro ? "p-erro" : c.ativa ? "p-ligado" : "p-pausado"}">${x.erro ? "com erro" : c.ativa ? esc(c.modo) : "pausada"}</span></div>
+      <small class="det">${esc(c.bot)} → <code>${esc(c.conversa)}</code> · ${x.assinada ? "assinada (HMAC)" : "sem assinatura"}${x.na_fila ? ` · ${x.na_fila} na fila` : ""}</small>
+      ${x.erro ? `<small class="erro-txt">${esc(x.erro)}</small>` : ""}
+      ${u.quando ? `<small class="det ${u.ok ? "" : "bad"}">última: ${esc(u.quando)} · ${esc(u.resultado)}</small>` : ""}
+      <small class="det mono">${esc(x.url_curta)}</small>
+      <div class="linha">
+        <button class="btn" data-ea="url" data-eid="${esc(x.id)}">URL</button>
+        <button class="btn" data-ea="testar" data-eid="${esc(x.id)}">Testar</button>
+        <button class="btn" data-ea="editar" data-eid="${esc(x.id)}">Editar</button>
+        <button class="btn" data-ea="segredo" data-eid="${esc(x.id)}">Segredo</button>
+        <button class="btn" data-ea="ativa" data-eid="${esc(x.id)}">${c.ativa ? "Pausar" : "Ligar"}</button>
+        <button class="btn perigo" data-ea="remover" data-eid="${esc(x.id)}">Remover</button>
+      </div>
+      <div id="ent-extra-${esc(x.id)}"></div>
+    </div>`;
+  }).join("") || `<p class="hint">Nenhuma entrada ainda.</p>`;
+  $("#ent-pub").innerHTML = ENT.entradas_url
+    ? `Endereço público: <code>${esc(ENT.entradas_url)}</code> → receptor em 127.0.0.1:${esc(ENT.entradas_porta)}`
+    : `Ainda sem endereço público: publique a porta ${esc(ENT.entradas_porta)} (só o caminho <code>/entrada/</code>) por um túnel e rode <code>pombo geral entradas_url=https://…</code>.`;
+  if (!ENT_EDITANDO) formEntrada(null);
+}
+function formEntrada(x) {
+  ENT_EDITANDO = x ? x.id : null;
+  const c = x ? x.cfg : ENT.padrao;
+  $("#ent-titulo").textContent = x ? `Editar "${x.id}"` : "Nova entrada";
+  $("#en-id").value = x ? x.id : ""; $("#en-id").disabled = !!x;
+  $("#en-nome").value = x ? c.nome : "";
+  const bots = (E ? E.bots : []).filter(b => b.cfg);
+  $("#en-bot").innerHTML = bots.map(b => `<option value="${esc(b.id)}">${esc(b.cfg.nome)} (${esc(b.cfg.canal)})</option>`).join("");
+  if (x) $("#en-bot").value = c.bot;
+  $("#en-conversa").value = x ? c.conversa : "";
+  $("#en-modo").value = c.modo; $("#en-prompt").value = c.prompt || ""; $("#en-prompt-box").hidden = c.modo !== "bot";
+  $("#en-mencoes").value = Object.entries(c.mencoes || {}).map(([n, v]) => `${n}=${v}`).join("\n");
+  $("#en-hassin").value = c.assinatura_header; $("#en-hts").value = c.timestamp_header;
+  $("#en-salvar").textContent = x ? "Salvar" : "Criar entrada"; $("#en-cancelar").hidden = !x; $("#en-erro").textContent = "";
+}
+function lerFormEntrada() {
+  const mencoes = {};
+  for (const l of $("#en-mencoes").value.split("\n").map(x => x.trim()).filter(Boolean)) {
+    const i = l.indexOf("=");
+    if (i < 1) throw new Error(`menção fica assim: Nome=5531999990000 (linha "${l}")`);
+    mencoes[l.slice(0, i).trim()] = l.slice(i + 1).trim();
+  }
+  return {nome: $("#en-nome").value.trim(), bot: $("#en-bot").value, conversa: $("#en-conversa").value.trim(), modo: $("#en-modo").value,
+          prompt: $("#en-prompt").value, mencoes, assinatura_header: $("#en-hassin").value.trim(), timestamp_header: $("#en-hts").value.trim()};
+}
+$("#ent").addEventListener("toggle", () => { if ($("#ent").open) { ENT_EDITANDO = null; carregarEntradas(); } });
+$("#en-modo").addEventListener("change", () => { $("#en-prompt-box").hidden = $("#en-modo").value !== "bot"; });
+$("#ent").addEventListener("click", async ev => {
+  const el = ev.target.closest("button");
+  if (!el) return;
+  const eid = el.dataset.eid, x = eid && ENT ? ENT.entradas.find(e => e.id === eid) : null, extra = eid ? $(`#ent-extra-${CSS.escape(eid)}`) : null;
+  try {
+    if (el.id === "en-cancelar") return formEntrada(null);
+    if (el.id === "en-salvar") {
+      $("#en-erro").textContent = "";
+      const cfg = lerFormEntrada();
+      try {
+        if (ENT_EDITANDO) { const atual = ENT.entradas.find(e => e.id === ENT_EDITANDO); await api("PUT", `/api/entradas/${encodeURIComponent(ENT_EDITANDO)}`, {cfg: {...atual.cfg, ...cfg}}); toast("Entrada salva."); }
+        else { const r = await api("POST", "/api/entradas", {id: $("#en-id").value.trim() || undefined, ...cfg}); toast("Entrada criada. Copie a URL e, se quiser assinatura, o segredo."); ENT_EDITANDO = null; await carregarEntradas(); const ex = $(`#ent-extra-${CSS.escape(r.id)}`); if (ex) ex.innerHTML = `<input type="text" readonly value="${esc(r.url)}" onclick="this.select()">`; return; }
+      } catch (e) { $("#en-erro").textContent = e.message; return; }
+      ENT_EDITANDO = null; return carregarEntradas();
+    }
+    switch (el.dataset.ea) {
+      case "url": { const r = await api("POST", `/api/entradas/${encodeURIComponent(eid)}/url`); extra.innerHTML = `<input type="text" readonly value="${esc(r.url)}" onclick="this.select()"><small class="det">Quem tiver essa URL consegue mandar mensagens (com segredo, só se assinar). <button class="btn" data-ea="novo-token" data-eid="${esc(eid)}">Trocar a URL</button></small>`; return; }
+      case "novo-token": { if (!confirm("Trocar a URL? A antiga para de valer na hora.")) return; const r = await api("POST", `/api/entradas/${encodeURIComponent(eid)}/segredo`, {novo_token: true}); extra.innerHTML = `<input type="text" readonly value="${esc(r.url)}" onclick="this.select()">`; toast("URL nova. Atualize no remetente."); return; }
+      case "testar": await api("POST", `/api/entradas/${encodeURIComponent(eid)}/testar`, {}); toast("Teste na fila. A mensagem chega na conversa em alguns segundos."); setTimeout(carregarEntradas, 4000); return;
+      case "editar": formEntrada(x); return;
+      case "ativa": await api("PUT", `/api/entradas/${encodeURIComponent(eid)}`, {cfg: {...x.cfg, ativa: !x.cfg.ativa}}); return carregarEntradas();
+      case "remover": if (!confirm(`Remover a entrada "${eid}"? A URL dela para de valer.`)) return; await api("DELETE", `/api/entradas/${encodeURIComponent(eid)}`); toast("Entrada removida."); return carregarEntradas();
+      case "segredo": extra.innerHTML = `<div class="linha"><input type="password" id="es-${esc(eid)}" placeholder="cole o segredo do remetente" autocomplete="off"><button class="btn" data-ea="seg-salvar" data-eid="${esc(eid)}">Salvar</button></div>
+          <div class="linha"><button class="btn" data-ea="seg-gerar" data-eid="${esc(eid)}">Gerar um</button>${x.assinada ? `<button class="btn perigo" data-ea="seg-tirar" data-eid="${esc(eid)}">Tirar a assinatura</button>` : ""}</div>`; return;
+      case "seg-salvar": await api("POST", `/api/entradas/${encodeURIComponent(eid)}/segredo`, {segredo: $(`#es-${CSS.escape(eid)}`).value}); toast("Segredo salvo."); return carregarEntradas();
+      case "seg-gerar": { if (x.assinada && !confirm("Trocar o segredo? O remetente precisa do novo.")) return; const r = await api("POST", `/api/entradas/${encodeURIComponent(eid)}/segredo`, {gerar: true}); await carregarEntradas(); $(`#ent-extra-${CSS.escape(eid)}`).innerHTML = `<input type="text" readonly value="${esc(r.segredo)}" onclick="this.select()"><small class="det">Aparece só agora: cole no remetente.</small>`; return; }
+      case "seg-tirar": if (!confirm("Tirar a assinatura? Quem tiver a URL passa a conseguir mandar.")) return; await api("POST", `/api/entradas/${encodeURIComponent(eid)}/segredo`, {tirar: true}); toast("Assinatura tirada."); return carregarEntradas();
+    }
+  } catch (e) { toast("Erro: " + e.message); }
+});
 
 window.addEventListener("beforeunload", e => { if (sujo()) { e.preventDefault(); e.returnValue = ""; } });
 atualizar();

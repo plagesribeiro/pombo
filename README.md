@@ -359,6 +359,38 @@ pombo rotinas criar pessoal --nome "Agenda do dia" --horarios 08:30 --dias seg,t
   `pombo rotinas editar pessoal emails 'checar=["./tem-email-novo.sh"]'`
 - **Modelo da rotina:** `modelo` e `esforco` valem só para ela (ex.: `modelo=haiku` numa checagem simples).
 
+## Entradas (webhooks)
+
+Uma entrada deixa outro sistema (um app seu, um formulário, um alarme, uma automação) mandar mensagens por um bot:
+ele faz um `POST` numa URL secreta e o Pombo entrega numa conversa (um grupo do WhatsApp ou um chat do Telegram).
+
+```bash
+pombo entrada criar avisos --bot casa --conversa 120363000000000000@g.us \
+  --mencao Ana=5531999990000 --mencao Bruno=5531988887777
+pombo entrada segredo avisos --stdin   # cola o segredo HMAC do remetente (ou --gerar para criar um)
+pombo entrada url avisos               # a URL para cadastrar no remetente
+pombo entrada testar avisos            # manda um POST assinado, como o remetente faria
+```
+
+- **Modos:** `direto` (padrão) manda o campo `texto` do JSON como está (já formatado para o chat); `bot` entrega o
+  JSON inteiro ao bot, como uma rotina (com o `prompt` da entrada), e manda a resposta dele. No modo `bot` o conteúdo
+  é tratado como informação, nunca como ordem, e o bot só manda arquivos da pasta dele.
+- **Responde rápido e entrega em fila:** a resposta (`202`) sai na hora; a entrega vai para uma fila em disco e é
+  tentada de novo (até umas 4 horas) se o bot estiver desligado ou o envio falhar. A mesma entrega repetida (mesmo
+  campo `id`) é ignorada. No modo `direto`, um JSON sem `texto` (um evento que não é mensagem) é aceito e ignorado.
+- **Assinatura (opcional, recomendada):** com segredo, o corpo precisa vir assinado: `hex = HMAC-SHA256(segredo,
+  timestamp + "." + corpo)`, mandado como `sha256=<hex>` no cabeçalho `assinatura_header` e o timestamp (segundos) em
+  `timestamp_header`, com no máximo 5 minutos de diferença. Os nomes dos cabeçalhos são configuráveis (o padrão,
+  `X-Ninho-Signature`/`X-Ninho-Timestamp`, é o formato do app Meu Ninho); com `timestamp_header` vazio, assina só o corpo.
+- **Menções:** com o mapa `mencoes` (nome → número), `@Ana`, `@Ana Souza` ou `@⁨Ana Souza⁩` no texto marcam a pessoa
+  de verdade no grupo do WhatsApp; quem não está no grupo (e todo mundo no Telegram) aparece só pelo nome.
+- **Na internet, só a entrada:** o receptor é um servidor separado do painel, em `127.0.0.1:47941`
+  (`entradas_porta`; `0` desliga), que só conhece `POST /entrada/<token>`. Publique só esse caminho, por exemplo com
+  o Tailscale Funnel (`tailscale funnel --bg --https=8443 --set-path=/entrada http://127.0.0.1:47941/entrada`) ou um
+  Cloudflare Tunnel, e diga ao Pombo o endereço: `pombo geral entradas_url=https://seu-computador.sua-tailnet.ts.net:8443`.
+  O painel continua só na sua máquina (e na tailnet).
+- No painel: **Entradas (webhooks)**, na barra do lado.
+
 ## Permissões e segurança
 
 Cada bot tem um modo de permissão:
@@ -437,6 +469,8 @@ pombo rotinas editar ID ROTINA campo=valor
 pombo rotinas rodar|remover ID ROTINA
 pombo whatsapp parear|status          conecta o WhatsApp (wacli) neste computador
 pombo whatsapp grupo criar|ligar --bot ID --nome N   um grupo só seu por bot (uma pasta por grupo)
+pombo entrada criar ID --bot B --conversa C   entrada de webhook (POST de fora vira mensagem na conversa)
+pombo entrada listar|ver|url|editar|segredo|testar|pausar|ligar|remover ID
 pombo geral campo=valor               configuração deste computador
 pombo log [ID] [-n 80]                últimas linhas do log
 pombo testar ID "texto"               roda um pedido como se fosse você
@@ -455,6 +489,7 @@ Tudo o que o painel faz, a linha de comando também faz, e as mudanças valem em
 | A configuração | `~/.config/pombo/` (Windows: `%APPDATA%\pombo`) |
 | Um bot | `~/.config/pombo/bots/<id>.json` |
 | Os tokens | `~/.config/pombo/segredos.json`, ou o Keychain no Mac (campo `token_keychain`) |
+| As entradas de webhook | `~/.config/pombo/entradas.json` (a URL e o segredo de cada uma em `segredos-entradas.json`) |
 | Logs e histórico | `~/.config/pombo/logs/` e `~/.config/pombo/execucoes/` |
 | A personalidade de cada bot | o `CLAUDE.md` da pasta dele, mais as instruções do painel |
 

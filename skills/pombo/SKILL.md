@@ -1,6 +1,6 @@
 ---
 name: pombo
-description: Use para ver ou mudar os bots do Pombo, os bots do Telegram (ou do WhatsApp, pelo wacli) que rodam o Claude Code neste computador - criar ou remover um bot, trocar a pasta, o token, quem pode falar com ele, permissões, MCPs, instruções, conversas e gatilho do WhatsApp, e criar, mudar, pausar ou rodar rotinas agendadas ("todo dia às 8h me manda..."). Gatilhos - "cria um bot", "bot no WhatsApp", "muda o horário da rotina", "adiciona uma rotina", "pausa o bot", "libera a Ana no bot", "por que o bot não respondeu", "qual o status dos bots", "atualiza o pombo", "pombo".
+description: Use para ver ou mudar os bots do Pombo, os bots do Telegram (ou do WhatsApp, pelo wacli) que rodam o Claude Code neste computador - criar ou remover um bot, trocar a pasta, o token, quem pode falar com ele, permissões, MCPs, instruções, conversas e gatilho do WhatsApp, criar, mudar, pausar ou rodar rotinas agendadas ("todo dia às 8h me manda...") e entradas de webhook (um sistema de fora manda um POST e a mensagem chega num grupo). Gatilhos - "webhook", "entrada", "URL para o app mandar mensagem no grupo", "cria um bot", "bot no WhatsApp", "muda o horário da rotina", "adiciona uma rotina", "pausa o bot", "libera a Ana no bot", "por que o bot não respondeu", "qual o status dos bots", "atualiza o pombo", "pombo".
 ---
 
 # Configurar o Pombo
@@ -40,6 +40,12 @@ pombo rotinas criar ID --nome "Agenda do dia" --horarios 08:30 --dias seg,ter,qu
 pombo rotinas editar ID ROTINA horarios=07:00,12:00 ativa=false prompt="..."
 pombo rotinas rodar ID ROTINA         # roda agora; o resultado vai para o dono (no WhatsApp, para o grupo, se o bot tiver um grupo só)
 pombo rotinas remover ID ROTINA
+
+pombo entrada                         # lista as entradas de webhook (URL, assinatura, última entrega)
+pombo entrada criar ID --bot B --conversa 1203...@g.us [--modo direto|bot] [--prompt "..."] [--mencao Ana=5531...]
+pombo entrada segredo ID --stdin      # segredo HMAC do remetente pela entrada padrão (--gerar cria um; --tirar)
+pombo entrada url|ver|testar|pausar|ligar|remover ID
+pombo entrada editar ID campo=valor   # ex.: modo=bot, mencoes.Ana=5531..., timestamp_header=
 
 pombo log ID -n 80                    # últimas linhas do log do bot
 pombo geral usuario_nome=Ana          # como os bots chamam o usuário
@@ -171,6 +177,31 @@ Dois jeitos (`whatsapp.meu_numero`):
 | `tolerancia_min` | se o computador estava dormindo no horário, ainda roda até X min depois (padrão 90) |
 | `checar` | comando (lista, ex.: `["./checar-email.sh"]`) que roda antes, na pasta do bot, por até 60 s. Saída 0 com texto: o agente roda e recebe o texto como "Novidades encontradas pelo checador:". Saída 0 sem texto ou código 1: a rotina não roda nessa vez (só fica no log; economiza o modelo). Outro erro: roda normalmente. Rodar agora (`/rodar`, painel) roda mesmo sem novidade |
 | `modelo`, `esforco` | o modelo e o esforço só desta rotina (vazio = os do bot). Ex.: `haiku` para uma checagem barata |
+
+## Entradas de webhook
+
+Uma entrada liga uma URL secreta (`POST <entradas_url>/entrada/<token>`) a um bot e a uma conversa dele (JID de grupo
+do WhatsApp, número, ou ID do chat do Telegram). Outro sistema manda um JSON e a mensagem chega lá. Fica em
+`entradas.json`; o token da URL e o segredo HMAC ficam em `segredos-entradas.json` (600): **nunca mostre o segredo no
+chat** e, quando o remetente devolver um segredo, grave direto com `pombo entrada segredo ID --stdin` (por pipe), sem
+imprimir. A URL tem o token: mande só para quem precisa cadastrar.
+
+| Campo | O que é |
+|---|---|
+| `bot`, `conversa` | quem entrega e onde |
+| `modo` | `direto` (padrão): manda o campo `campo_texto` (padrão `texto`) como está, sem mudar a formatação. `bot`: o bot recebe o JSON como uma rotina (com `prompt`) e a resposta dele vai para a conversa (`SEM_NOVIDADE` = nada); arquivos só da pasta do bot |
+| `mencoes` | `{"Ana": "5531..."}`: `@Ana`, `@Ana Souza` ou `@⁨Ana Souza⁩` marcam a pessoa se ela estiver no grupo; senão fica só o nome |
+| `campo_id` | o campo que identifica a entrega (padrão `id`): a mesma de novo é ignorada |
+| `assinatura_header`, `timestamp_header`, `tolerancia_s` | com segredo: `sha256=<hex>` de `HMAC-SHA256(segredo, timestamp + "." + corpo)`; padrão `X-Ninho-Signature`/`X-Ninho-Timestamp`, 300 s. `timestamp_header` vazio = assina só o corpo |
+| `ativa` | `false` recusa (503) |
+
+- Responde 202 na hora e entrega por uma fila em disco; tenta de novo por umas 4 horas se o bot estiver desligado. No
+  modo `direto`, JSON sem texto é aceito (200) e ignorado. `pombo entrada ver ID` mostra a última entrega (`ultima`).
+- O receptor é separado do painel: `127.0.0.1:<entradas_porta>` (padrão 47941; `0` desliga), só `POST /entrada/<token>`.
+  É o único que pode ir para a internet: publique só `/entrada` (Tailscale Funnel em 443/8443/10000 com `--set-path=/entrada`,
+  ou um Cloudflare Tunnel) e grave o endereço em `pombo geral entradas_url=https://...`. Nunca publique o painel.
+- Entrada nova vale na hora (sem reiniciar). O receptor só existe a partir da versão 0.12.0 do serviço: se
+  `pombo entrada testar` disser que ele não respondeu, rode `pombo atualizar`.
 
 ## Mensagens agendadas (lembretes pedidos na conversa)
 

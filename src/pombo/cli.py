@@ -44,6 +44,10 @@ Uso comum:
   pombo whatsapp grupo criar --bot ID [--nome N]     cria um grupo só seu e liga ao bot (sem gatilho)
   pombo whatsapp grupo ligar --bot ID --nome N|JID   liga ao bot um grupo que já existe
 
+  pombo entrada criar ID --bot B --conversa C [--modo direto|bot] [--mencao Ana=5531...] [--segredo-stdin]
+                                    entrada de webhook: POST /entrada/<token> manda na conversa do bot
+  pombo entrada listar|ver|url|editar|segredo|testar|pausar|ligar|remover ID
+
   pombo geral [campo=valor]         nome do computador, como os bots chamam você, seu ID do Telegram
   pombo log [ID] [-n 80]            últimas linhas do log
   pombo testar ID "texto"           roda um pedido como se fosse você (resposta no Telegram)
@@ -527,6 +531,170 @@ def cmd_whatsapp_grupo(a, w):
           "se entrar mais alguém, ele volta a exigir o gatilho.")
 
 
+def _ler_segredo(a):
+    """O segredo HMAC vem de um arquivo, da entrada padrão ou é gerado; nunca pela linha de comando (fica no
+    histórico do terminal). Devolve (segredo ou None, gerado?)."""
+    if getattr(a, "gerar_segredo", False):
+        import secrets
+        return "whsec_" + secrets.token_urlsafe(32), True
+    if getattr(a, "segredo_arquivo", None):
+        with open(os.path.expanduser(a.segredo_arquivo), encoding="utf-8") as f:
+            return f.read().strip(), False
+    if getattr(a, "segredo_stdin", False):
+        texto = sys.stdin.read().strip() if not sys.stdin.isatty() else getpass.getpass("Segredo (não aparece): ").strip()
+        return texto, False
+    return None, False
+
+
+def _situacao_entradas():
+    from . import entradas
+    return entradas.situacao_em_disco()
+
+
+def _descrever_entrada(eid, e, sit, geral):
+    seg = config.segredo_da_entrada(eid)
+    ultima = sit["ultimas"].get(eid) or {}
+    return {"id": eid, **e, "url": config.url_da_entrada(eid, geral), "assinada": bool(seg["segredo"]),
+            "na_fila": sit["fila"].get(eid, 0), "ultima": ultima, "ultima_recusa": sit["recusas"].get(eid) or {}}
+
+
+def cmd_entrada(a):
+    acao = a.acao or "listar"
+    geral = config.carregar_geral()
+    if acao == "listar":
+        todas = config.carregar_entradas()
+        sit = _situacao_entradas()
+        if a.json:
+            return mostrar_json([_descrever_entrada(k, v, sit, geral) for k, v in todas.items()])
+        if not todas:
+            print("Nenhuma entrada. Crie com: pombo entrada criar ID --bot BOT --conversa CONVERSA")
+        for eid, e in todas.items():
+            ult = sit["ultimas"].get(eid) or {}
+            print(f"- {eid}: bot {e.get('bot')} → {e.get('conversa')} ({e.get('modo')})"
+                  f"{'' if e.get('ativa', True) else ' (pausada)'}{' ⚠️ ' + e['_erro'] if e.get('_erro') else ''}")
+            print(f"    {config.url_da_entrada(eid, geral)}  assinatura: "
+                  f"{'sim' if config.segredo_da_entrada(eid)['segredo'] else 'não'}"
+                  + (f"  · última: {ult.get('quando')} {ult.get('resultado')}" if ult else ""))
+        if not geral.get("entradas_url"):
+            print("\n(O endereço público ainda não está configurado: pombo geral entradas_url=https://...)")
+        return
+    if not a.id:
+        sair(f"faltou o id da entrada: pombo entrada {acao} ID")
+    if acao == "receber":
+        return _receber(a)
+    todas = config.carregar_entradas()
+    if acao == "criar":
+        if a.id in todas:
+            sair(f'já existe a entrada "{a.id}" (use pombo entrada editar)')
+        e = {"nome": a.nome or a.id, "bot": a.bot or "", "conversa": a.conversa or "", "modo": a.modo or "direto",
+             "prompt": a.prompt or "", "mencoes": a.mencao or {}}
+        for campo in ("assinatura_header", "timestamp_header"):
+            if getattr(a, campo) is not None:
+                e[campo] = getattr(a, campo)
+        segredo, gerado = _ler_segredo(a)
+        e = config.salvar_entrada(a.id, e)
+        if segredo:
+            config.gravar_segredo_entrada(a.id, segredo)
+        print(f'Entrada "{a.id}" criada: {e["bot"]} → {e["conversa"]} (modo {e["modo"]}).')
+        print(f"URL: {config.url_da_entrada(a.id, geral)}")
+        if gerado:
+            print(f"Segredo HMAC (aparece só agora; cadastre no remetente): {segredo}")
+        elif not segredo:
+            print("Sem assinatura: quem tiver a URL consegue mandar. Para exigir: pombo entrada segredo "
+                  f"{a.id} --gerar (ou --stdin)")
+        return
+    if a.id not in todas:
+        sair(f'não existe a entrada "{a.id}". Entradas: {", ".join(todas) or "nenhuma"}')
+    e = {k: v for k, v in todas[a.id].items() if not k.startswith("_")}
+    if acao == "ver":
+        return mostrar_json(_descrever_entrada(a.id, e, _situacao_entradas(), geral))
+    if acao == "url":
+        print(config.url_da_entrada(a.id, geral))
+        return
+    if acao in ("editar", "pausar", "ligar"):
+        if acao == "editar":
+            if not a.pares:
+                sair("use campo=valor (ex.: modo=bot, mencoes.Ana=5531999990000)")
+            config.aplicar_campos(e, a.pares)
+        else:
+            e["ativa"] = acao == "ligar"
+        config.salvar_entrada(a.id, e)
+        print(f'Entrada "{a.id}" ' + {"editar": "atualizada.", "pausar": "pausada.", "ligar": "ligada."}[acao])
+        return
+    if acao == "segredo":
+        if a.tirar:
+            config.gravar_segredo_entrada(a.id, "")
+            print(f'Entrada "{a.id}" sem assinatura.')
+            return
+        if a.novo_token:
+            config.gravar_segredo_entrada(a.id, None, novo_token=True)
+            print(f"URL nova (a antiga parou de valer): {config.url_da_entrada(a.id, geral)}")
+            return
+        segredo, gerado = _ler_segredo(a)
+        if not segredo:
+            sair("use --gerar, --stdin (cole o segredo, ou mande por um pipe) ou --segredo-arquivo ARQ")
+        config.gravar_segredo_entrada(a.id, segredo)
+        print(f'Segredo da entrada "{a.id}" salvo em {config.arq_segredos_entradas()} (só seu usuário lê).')
+        if gerado:
+            print(f"Segredo HMAC (aparece só agora; cadastre no remetente): {segredo}")
+        return
+    if acao == "testar":
+        return _testar_entrada(a, e, geral)
+    if acao == "remover":
+        config.remover_entrada(a.id)
+        print(f'Entrada "{a.id}" removida (a URL dela parou de valer).')
+        return
+    sair(f"ação desconhecida: {acao}")
+
+
+def _testar_entrada(a, e, geral):
+    """Manda um POST assinado para o receptor deste computador, como o remetente faria."""
+    import secrets
+    import time
+    from .entradas import assinar
+    porta = geral.get("entradas_porta")
+    if not porta:
+        sair("o receptor está desligado (entradas_porta = 0)")
+    seg = config.segredo_da_entrada(a.id)
+    dados = {e["campo_id"]: "teste-" + secrets.token_hex(6), "evento": "pombo.teste",
+             e["campo_texto"]: a.texto or f'🐦 Teste da entrada "{e["nome"]}"'}
+    corpo = json.dumps(dados, ensure_ascii=False).encode()
+    cab = {"Content-Type": "application/json"}
+    if seg["segredo"]:
+        ts = str(int(time.time()))
+        if e["timestamp_header"]:
+            cab[e["timestamp_header"]] = ts
+        cab[e["assinatura_header"]] = assinar(seg["segredo"], corpo, ts if e["timestamp_header"] else None)
+    req = urllib.request.Request(f"http://127.0.0.1:{porta}/entrada/{seg['token']}", data=corpo, headers=cab,
+                                 method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            print(f"Recebido ({r.status}): {r.read().decode()}. A mensagem sai em alguns segundos.")
+    except urllib.error.HTTPError as err:
+        sair(f"O receptor recusou ({err.code}): {err.read().decode(errors='replace')}")
+    except (urllib.error.URLError, OSError) as err:
+        sair(f"O receptor não respondeu em 127.0.0.1:{porta} ({err}). O serviço está rodando a versão com entradas? "
+             "(pombo atualizar)")
+
+
+def _receber(a):
+    """Só o receptor e a entrega, neste terminal (para testar sem o serviço, ou antes de ele reiniciar)."""
+    from .entradas import Entradas
+    ent = Entradas(None)
+    if not ent.garantir_receptor(a.porta):
+        sair("não consegui abrir o receptor (a porta está ocupada? o serviço já recebe as entradas)")
+    print(f"Recebendo em http://127.0.0.1:{ent.porta}/entrada/<token> (Ctrl+C para parar).", flush=True)
+    import time
+    try:
+        while True:
+            ent.acordar.wait(2)
+            ent.acordar.clear()
+            ent.entregar_vencidas()
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        ent.parar()
+
+
 def cmd_migrar(a):
     from .migrar import migrar
     bot_id = migrar(a.de, a.id, a.usuario or "")
@@ -660,6 +828,29 @@ def montar():
     s.add_argument("--wacli", help="caminho do wacli, se não estiver no PATH")
     s.set_defaults(fn=cmd_whatsapp)
 
+    s = sub.add_parser("entrada", help="entradas de webhook: um POST de fora vira mensagem numa conversa")
+    s.add_argument("acao", nargs="?", choices=["listar", "criar", "ver", "url", "editar", "segredo", "testar", "pausar",
+                                               "ligar", "remover", "receber"])
+    s.add_argument("id", nargs="?", help="id da entrada (letras minúsculas, números e hífen)")
+    s.add_argument("pares", nargs="*", help="com editar: campo=valor")
+    s.add_argument("--bot", help="criar: o bot que entrega")
+    s.add_argument("--conversa", help="criar: JID do grupo do WhatsApp (1203...@g.us), número, ou ID do chat do Telegram")
+    s.add_argument("--nome")
+    s.add_argument("--modo", choices=list(config.MODOS_ENTRADA), help="direto (padrão): manda o texto; bot: o bot responde")
+    s.add_argument("--prompt", help="modo bot: o que fazer com o que chegar")
+    s.add_argument("--mencao", action="append", help="Nome=5531999990000 (pode repetir): @Nome marca a pessoa no grupo")
+    s.add_argument("--assinatura-header", help="cabeçalho da assinatura (padrão X-Ninho-Signature)")
+    s.add_argument("--timestamp-header", help='cabeçalho do timestamp (padrão X-Ninho-Timestamp; "" = assina só o corpo)')
+    s.add_argument("--gerar-segredo", "--gerar", action="store_true", help="gera o segredo HMAC (mostra uma vez)")
+    s.add_argument("--segredo-stdin", "--stdin", action="store_true", help="lê o segredo HMAC da entrada padrão")
+    s.add_argument("--segredo-arquivo", help="lê o segredo HMAC deste arquivo")
+    s.add_argument("--tirar", action="store_true", help="segredo: tira a assinatura")
+    s.add_argument("--novo-token", action="store_true", help="segredo: troca a URL (a antiga para de valer)")
+    s.add_argument("--texto", help="testar: o texto da mensagem de teste")
+    s.add_argument("--porta", type=int, help="receber: porta (padrão: entradas_porta)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_entrada)
+
     s = sub.add_parser("geral", help="configuração geral deste computador")
     s.add_argument("pares", nargs="*")
     s.set_defaults(fn=cmd_geral)
@@ -713,6 +904,8 @@ def main(argv=None):
     if not getattr(a, "fn", None):
         p.print_help()
         return
+    if a.cmd == "entrada" and a.acao == "receber":
+        a.id = a.id or "-"
     if a.cmd == "rotinas":
         if not a.id:
             sair("faltou o id do bot: pombo rotinas ID")

@@ -2025,3 +2025,152 @@ class ChecarRotina(unittest.TestCase):
 def escrever(arq, texto):
     with open(arq, "w", encoding="utf-8") as f:
         f.write(texto)
+
+
+class EntradasDeWebhook(unittest.TestCase):
+    """POST /entrada/<token> -> mensagem numa conversa de um bot (entradas.py)."""
+
+    def setUp(self):
+        from pombo import entradas
+        self.ent = entradas
+        for b in ("casa-zap", "casa-tg"):
+            if config.existe(b):
+                config.remover_bot(b)
+        config.salvar_bot("casa-tg", {"pasta": "~", "usuarios_permitidos": [7]})
+        config.salvar_bot("casa-zap", {"pasta": "~", "canal": "whatsapp", "usuarios_permitidos": ["5531999990000"],
+                                       "whatsapp": {"meu_numero": False, "conversas": ["120363000000000001@g.us"],
+                                                    "gatilho": "", "gatilho_sempre": False, "prefixo": ""}})
+        for eid in list(config.carregar_entradas()):
+            config.remover_entrada(eid)
+        config.Estado("_entradas").atualizar(lambda d: d.clear())
+
+    def criar(self, eid="avisos", **kw):
+        e = {"bot": "casa-zap", "conversa": "120363000000000001@g.us",
+             "mencoes": {"Ana Souza": "+55 31 99999-0000", "Bruno": "5531988887777"}, **kw}
+        return config.salvar_entrada(eid, e)
+
+    def test_validacao(self):
+        e = self.criar()
+        self.assertEqual(e["mencoes"], {"Ana Souza": "5531999990000", "Bruno": "5531988887777"})
+        self.assertEqual((e["modo"], e["assinatura_header"], e["campo_texto"]), ("direto", "X-Ninho-Signature", "texto"))
+        self.assertTrue(config.segredo_da_entrada("avisos")["token"])
+        self.assertEqual(config.salvar_entrada("tg", {"bot": "casa-tg", "conversa": "-1001234"})["conversa"], -1001234)
+        for ruim in ({"bot": "nao-existe", "conversa": "1"}, {"bot": "casa-tg", "conversa": "abc"},
+                     {"bot": "casa-zap", "conversa": "120363@g.us", "modo": "outro"},
+                     {"bot": "casa-zap", "conversa": "x@g.us", "mencoes": {"Ana": "12"}},
+                     {"bot": "casa-zap", "conversa": "1203@g.us", "campo_novo": 1}):
+            with self.assertRaises(config.ErroConfig):
+                config.salvar_entrada("ruim", ruim)
+        self.assertNotIn("token", json.dumps(config.ler_json(config.arq_entradas(), {})))
+
+    def test_mencoes(self):
+        m = {"Ana Souza": "5531999990000", "Bruno": "5531988887777", "Élcio": "5531977776666"}
+        no_grupo = lambda n: n != "5531988887777"
+        f = lambda t: self.ent.aplicar_mencoes(t, m, no_grupo)
+        self.assertEqual(f("Bom dia @Ana"), "Bom dia @5531999990000")
+        self.assertEqual(f("oi @⁨Ana Souza⁩!"), "oi @5531999990000!")
+        self.assertEqual(f("oi @Ana Souza, tudo?"), "oi @5531999990000, tudo?")
+        self.assertEqual(f("vez do @Bruno"), "vez do Bruno")              # não está no grupo: só o nome
+        self.assertEqual(f("e @⁨Carla Dias⁩"), "e Carla Dias")  # fora do mapa: só o nome
+        self.assertEqual(f("@elcio e @ana"), "@5531977776666 e @5531999990000")
+        self.assertEqual(f("email ana@Ana.com e @Zé"), "email ana@Ana.com e @Zé")
+        self.assertEqual(self.ent.aplicar_mencoes("@Ana", m), "Ana")  # Telegram: ninguém é marcado
+
+    def test_assinatura(self):
+        e = self.criar()
+        corpo = b'{"id":"1","texto":"oi"}'
+        ts = 1_800_000_000
+        cab = {"X-Ninho-Timestamp": str(ts), "X-Ninho-Signature": self.ent.assinar("whsec_abc123abc123abc1", corpo, ts)}
+        ok = lambda c, agora=ts: self.ent.conferir_assinatura(e, "whsec_abc123abc123abc1", corpo, c, agora)
+        self.assertIsNone(ok(cab))
+        self.assertIsNone(self.ent.conferir_assinatura(e, "", corpo, {}))  # sem segredo: não confere
+        self.assertEqual(ok(cab, ts + 301), "timestamp fora da janela")
+        self.assertEqual(ok({**cab, "X-Ninho-Signature": "sha256=00"}), "assinatura não confere")
+        self.assertEqual(ok({"X-Ninho-Timestamp": str(ts)}), "faltou a assinatura")
+        e2 = dict(e, timestamp_header="", assinatura_header="X-Sig")
+        sig = self.ent.assinar("whsec_abc123abc123abc1", corpo)
+        self.assertIsNone(self.ent.conferir_assinatura(e2, "whsec_abc123abc123abc1", corpo, {"X-Sig": sig}))
+
+    def test_receber_dedupe_e_entregar(self):
+        from unittest import mock
+        self.criar()
+        config.gravar_segredo_entrada("avisos", "whsec_segredo-de-teste-123")
+        token = config.segredo_da_entrada("avisos")["token"]
+        ent = self.ent.Entradas(None)
+        corpo = json.dumps({"evento": "x.disparou", "id": "e1", "texto": "*Resumo*\n- lixo @Ana", "extra": {}}).encode()
+        ts = str(int(__import__("time").time()))
+        cab = {"X-Ninho-Timestamp": ts, "X-Ninho-Signature": self.ent.assinar("whsec_segredo-de-teste-123", corpo, ts)}
+        self.assertEqual(ent.receber("x" * 32, cab, corpo)[0], 404)
+        self.assertEqual(ent.receber(token, {**cab, "X-Ninho-Signature": "sha256=ab"}, corpo)[0], 401)
+        self.assertEqual(ent.receber(token, cab, corpo)[0], 202)
+        self.assertEqual(ent.receber(token, cab, corpo), (200, {"ok": True, "repetido": True}))
+        sem = json.dumps({"id": "e2", "evento": "outro"}).encode()
+        cab2 = {"X-Ninho-Timestamp": ts, "X-Ninho-Signature": self.ent.assinar("whsec_segredo-de-teste-123", sem, ts)}
+        self.assertEqual(ent.receber(token, cab2, sem)[0], 200)  # sem texto: aceito e ignorado
+        self.assertEqual(len(ent.estado.ler()["fila"]), 1)
+        runner = mock.Mock()
+        runner.canal.pessoas.return_value = [{"telefone": "5531999990000", "lid": "111", "nome": "Ana Souza"}]
+        with mock.patch.object(ent, "_runner", return_value=runner):
+            ent.entregar_vencidas()
+        runner.canal.responder.assert_called_once_with("120363000000000001@g.us", "*Resumo*\n- lixo @5531999990000",
+                                                       formatar=False)
+        self.assertEqual(ent.estado.ler()["fila"], [])
+        self.assertTrue(ent.estado.ler()["ultimas"]["avisos"]["ok"])
+
+    def test_bot_desligado_tenta_de_novo(self):
+        from unittest import mock
+        self.criar()
+        ent = self.ent.Entradas(None)
+        token = config.segredo_da_entrada("avisos")["token"]
+        self.assertEqual(ent.receber(token, {}, b'{"texto": "oi"}')[0], 202)  # sem segredo, sem id: aceita
+        with mock.patch.object(ent, "_runner", return_value=None):
+            ent.entregar_vencidas()
+        fila = ent.estado.ler()["fila"]
+        self.assertEqual((len(fila), fila[0]["tentativas"]), (1, 1))
+        self.assertGreater(fila[0]["proxima"], __import__("time").time())
+
+    def test_modo_bot(self):
+        from unittest import mock
+        from pombo import execucao
+        self.criar(modo="bot", prompt="Resuma.")
+        ent = self.ent.Entradas(None)
+        token = config.segredo_da_entrada("avisos")["token"]
+        ent.receber(token, {}, b'{"id": "b1", "evento": "porta.aberta", "quem": "Ana"}')
+        cfg = config.validar_bot(config.carregar_bot("casa-zap"))
+        r = execucao.BotRunner("casa-zap", cfg, config.carregar_geral(), "")
+        with mock.patch.object(ent, "_runner", return_value=r), \
+                mock.patch.object(r.canal, "responder", return_value=[1]) as resp, \
+                mock.patch.object(r.canal, "pessoas", return_value=[{"telefone": "5531999990000", "lid": "", "nome": "Ana"}]), \
+                mock.patch.object(r, "rodar_agente", return_value=("A porta abriu, @Ana.", "S1", None, {})) as agente:
+            ent.entregar_vencidas()
+        self.assertIn("porta.aberta", agente.call_args[0][0])
+        self.assertIn("Resuma.", agente.call_args[0][0])
+        self.assertEqual(resp.call_args[0][:2], ("120363000000000001@g.us", "A porta abriu, @5531999990000."))
+
+    def test_receptor_so_conhece_a_entrada(self):
+        import urllib.error
+        import urllib.request
+        self.criar()
+        ent = self.ent.Entradas(None)
+        import socket
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            porta = s.getsockname()[1]
+        self.assertTrue(ent.garantir_receptor(porta))
+        try:
+            def chamar(metodo, caminho, corpo=None):
+                req = urllib.request.Request(f"http://127.0.0.1:{porta}{caminho}", data=corpo, method=metodo)
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        return r.status
+                except urllib.error.HTTPError as e:
+                    return e.code
+            token = config.segredo_da_entrada("avisos")["token"]
+            self.assertEqual(chamar("GET", "/"), 404)
+            self.assertEqual(chamar("GET", "/api/estado"), 404)
+            self.assertEqual(chamar("GET", f"/entrada/{token}"), 404)
+            self.assertEqual(chamar("POST", "/api/bots", b"{}"), 404)
+            self.assertEqual(chamar("POST", f"/entrada/{token}", b"nao e json"), 400)
+            self.assertEqual(chamar("POST", f"/entrada/{token}", b'{"texto": "oi", "id": "h1"}'), 202)
+        finally:
+            ent.parar()

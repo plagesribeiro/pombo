@@ -665,6 +665,8 @@ class BotRunner:
 
     def _avaliar(self, item, chats_esperando, est=None):
         """O Trabalho para rodar este item agora, ou None se ele precisa esperar. Chamar com a fila.cond na mão."""
+        if item[0] == "entrada":
+            return Trabalho("entrada", chat=item[1]["conversa"], desc="entrada: " + item[1]["nome"])
         if item[0] == "rotina":
             rid = item[1]
             sessao = None
@@ -738,9 +740,12 @@ class BotRunner:
                     self.processar_mensagem(item[1], trab)
                 elif item[0] == "rotina":
                     self.processar_rotina(item[1], manual=item[2])
+                elif item[0] == "entrada":
+                    self.processar_entrada(item[1])
             except Exception:
                 self.log("erro ao processar:\n" + traceback.format_exc())
-                chat = item[1].get("chat") if item[0] == "mensagem" else self.destino_rotinas()
+                chat = (item[1].get("chat") if item[0] == "mensagem" else item[1].get("conversa") if item[0] == "entrada"
+                        else self.destino_rotinas())
                 if chat:
                     try:
                         ultimo = traceback.format_exc().strip().splitlines()[-1][:200]
@@ -1305,6 +1310,29 @@ class BotRunner:
         enviado, _ = self.enviar_resultado(chat, resultado, erro, info, nova, cabecalho=f"⏰ **{r['nome']}**\n\n")
         self.registrar(inicio, "rotina", r["prompt"], enviado, erro, info, nova, rid)
         self.log(f'rotina "{r["nome"]}" terminou' + (f" com erro: {erro}" if erro else ""))
+
+
+    def processar_entrada(self, pedido):
+        """Modo "bot" de uma entrada de webhook (entradas.py): o agente recebe o JSON como uma rotina e a resposta
+        vai para a conversa da entrada. Arquivos, só da pasta do bot (o conteúdo veio de fora)."""
+        from .entradas import ENTRADA, PROMPT_PADRAO, aplicar_mencoes, quem_esta_no_grupo
+        inicio = time.time()
+        chat = pedido["conversa"]
+        dados = json.dumps(pedido["dados"], ensure_ascii=False, indent=2)[:NOVIDADES_MAX]
+        prompt = ENTRADA.format(nome=pedido["nome"], prompt=(pedido.get("prompt") or PROMPT_PADRAO).strip(),
+                                dados=dados, canal=self.canal.nome)
+        self.log(f'entrada "{pedido["nome"]}" começando')
+        resultado, nova, erro, info = self.rodar_agente(prompt, None, SemAndamento(), cfg=self.cfg_da_conversa(chat))
+        resultado = tirar_avisos(resultado, [])
+        if not erro and sem_novidade(resultado):
+            self.log(f'entrada "{pedido["nome"]}": sem novidade, nada enviado')
+            self.registrar(inicio, "entrada", prompt, "SEM_NOVIDADE (nada enviado)", None, info, nova)
+            return
+        if pedido.get("mencoes"):
+            resultado = aplicar_mencoes(resultado, pedido["mencoes"], quem_esta_no_grupo(self, chat))
+        enviado, _ = self.enviar_resultado(chat, resultado, erro, info, nova, restrito=True)
+        self.registrar(inicio, "entrada", prompt, enviado, erro, info, nova)
+        self.log(f'entrada "{pedido["nome"]}" terminou' + (f" com erro: {erro}" if erro else ""))
 
 
 def sem_novidade(texto):

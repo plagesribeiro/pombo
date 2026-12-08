@@ -28,6 +28,7 @@ class Servico:
         self._trava = threading.RLock()
         self.inicio = time.time()
         self._ocioso_antes = False
+        self.entradas = None  # entradas de webhook (entradas.py): o receptor e a fila de entrega
 
     # ---------------------------------------------------------------- bots
 
@@ -163,6 +164,8 @@ class Servico:
         from .whatsapp import pareando_agora
         if pareando_agora():  # reiniciar no meio mataria o pareamento (e deixaria os bots daquele número pausados)
             return False
+        if self.entradas and self.entradas.ocupado():  # mandando uma entrada agora (a fila fica em disco)
+            return False
         with self._trava:
             return all(not r.ocupado and r.fila.empty() for r in self.runners.values())
 
@@ -183,6 +186,8 @@ class Servico:
 
     def parar_canais(self):
         """Antes de trocar o processo: o que roda por fora (o wacli sync do WhatsApp) não pode ficar órfão."""
+        if self.entradas:
+            self.entradas.parar()  # libera a porta do receptor para o processo novo
         with self._trava:
             runners = list(self.runners.values())
         for r in runners:
@@ -228,10 +233,20 @@ class Servico:
         except OSError as e:
             log(f"o painel não abriu na porta {self.geral['painel_porta']}: {e}")
         threading.Thread(target=self._laco_agenda, name="agenda", daemon=True).start()
+        from .entradas import Entradas
+        self.entradas = Entradas(self)
+        try:
+            self.entradas.iniciar()
+        except Exception:
+            log("erro ao ligar as entradas de webhook:\n" + traceback.format_exc())
         ultima_pausa = time.time()
         while True:
             if time.time() - ultima_pausa > 30:
                 ultima_pausa = time.time()
+                try:
+                    self.entradas.garantir_receptor()  # a porta estava ocupada, ou mudou em geral.json
+                except Exception:
+                    log("erro no receptor das entradas:\n" + traceback.format_exc())
                 try:
                     from .whatsapp import restaurar_pausas
                     restaurar_pausas()  # uma pausa (pareamento, grupo novo) cujo processo morreu no meio

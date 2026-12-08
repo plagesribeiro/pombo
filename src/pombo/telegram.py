@@ -131,12 +131,15 @@ def pedacos(texto, limite=3800):
     return blocos or ["(sem texto)"]
 
 
-def responder(tg, chat, texto, responder_a=None, log=None, silencioso=False):
-    """Manda o texto (em partes, se for longo). Devolve os message_id enviados."""
+def responder(tg, chat, texto, responder_a=None, log=None, silencioso=False, formatar=True):
+    """Manda o texto (em partes, se for longo). Devolve os message_id enviados. formatar=False: vai como está."""
     ids = []
     for i, p in enumerate(pedacos(texto)):
         extra = dict(reply_to_message_id=responder_a if i == 0 else None, allow_sending_without_reply="true",
                      disable_web_page_preview="true", disable_notification="true" if silencioso else None)
+        if not formatar:
+            ids.append(tg.call("sendMessage", chat_id=chat, text=p, **extra).get("message_id"))
+            continue
         try:
             r = tg.call("sendMessage", chat_id=chat, text=para_html(p), parse_mode="HTML", **extra)
         except ErroTelegram as e:
@@ -236,8 +239,8 @@ class CanalTelegram:
 
     # ---- mandar
 
-    def responder(self, chat, texto, responder_a=None, silencioso=False):
-        return responder(self.tg, chat, texto, responder_a, log=self.r.log, silencioso=silencioso)
+    def responder(self, chat, texto, responder_a=None, silencioso=False, formatar=True):
+        return responder(self.tg, chat, texto, responder_a, log=self.r.log, silencioso=silencioso, formatar=formatar)
 
     def aviso(self, chat, texto, responder_a=None):
         try:
