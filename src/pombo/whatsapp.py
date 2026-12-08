@@ -185,8 +185,8 @@ def _indice_de_pessoas(pessoas):
 def marcar_pessoas(texto, pessoas):
     """('oi @553186590220 e @Picles', [{'telefone': '553186590220', 'lid': '780224', 'nome': 'Picles'}]) ->
     ('oi @780224 e @780224', ['780224@lid']). No WhatsApp, marcar de verdade é pôr @ e o número (ou o LID) no texto
-    e mandar a lista de marcados junto; só '@Nome' fica como texto. Aceita o número com ou sem o 9, o LID e o nome
-    exato de quem está no grupo (nome repetido no grupo não marca)."""
+    e mandar a lista de marcados junto; só '@Nome' fica como texto. Aceita o número com ou sem o 9, o LID, o nome
+    de quem está no grupo e um pedaço do nome que só uma pessoa tem (nome repetido no grupo não marca)."""
     idx = _indice_de_pessoas(pessoas)
     if not idx or "@" not in (texto or ""):
         return texto, []
@@ -201,15 +201,20 @@ def marcar_pessoas(texto, pessoas):
         alvo = idx.get(m.group(1))
         return marca(alvo) if alvo else m.group(0)
     texto = re.sub(r"(?<![^\W_])(?<!@)@\+?(\d{6,20})(?!\d)", por_numero, texto)
-    nomes = {}
+    nomes, partes = {}, {}
     for p in pessoas:
         nome = " ".join((p.get("nome") or "").split())
         if len(nome) >= 2 and not nome.isdigit():
             nomes.setdefault(nome.lower(), []).append(p)
-    for chave in sorted(nomes, key=len, reverse=True):
-        if len(nomes[chave]) != 1:
+            for parte in set(nome.lower().split()):
+                if len(parte) >= 2 and not parte.isdigit():
+                    partes.setdefault(parte, []).append(p)
+    # o nome inteiro primeiro (o mais comprido antes); depois um pedaço do nome que só uma pessoa do grupo tem
+    # ("@Paiva" para "Joao Paiva"; "@Pedro" com dois Pedros no grupo não marca ninguém)
+    for chave in sorted(nomes, key=len, reverse=True) + sorted(set(partes) - set(nomes), key=len, reverse=True):
+        if len((nomes.get(chave) or partes.get(chave) or [])) != 1:
             continue
-        p = nomes[chave][0]
+        p = (nomes.get(chave) or partes.get(chave))[0]
         alvo = idx.get(p.get("lid") or "") or idx.get(p.get("telefone") or "")
         if alvo:
             texto = re.sub(r"(?<![^\W_])(?<!@)@" + re.escape(chave).replace("\\ ", r"\s+") + r"(?![^\W_])",

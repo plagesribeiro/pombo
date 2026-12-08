@@ -1367,6 +1367,8 @@ class NumeroDoBot(unittest.TestCase):
         self.assertEqual(self.w.marcar_pessoas("@Picles e @picles", ps), ("@78022476619828 e @78022476619828",
                                                                             ["78022476619828@lid"]))
         self.assertEqual(self.w.marcar_pessoas("sem marca @99999999", ps), ("sem marca @99999999", []))
+        self.assertEqual(self.w.marcar_pessoas("@Antunes @pedro", ps), ("@5511988772270 @pedro",
+                                                                        ["5511988772270@s.whatsapp.net"]))
         self.assertEqual(self.w.marcar_pessoas("@Picles", []), ("@Picles", []))
 
     def test_no_grupo_marcando_o_pombo(self):
