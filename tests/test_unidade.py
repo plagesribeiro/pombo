@@ -1386,6 +1386,12 @@ class NumeroDoBot(unittest.TestCase):
         # outra pessoa marcando o Pombo: nada
         self.assertIsNone(self.chegar(self.bot_r, self.dobot, self.grupo, "@5531977776666 me ajuda", de_mim=False,
                                       remetente="5531955556666@s.whatsapp.net"))
+        # foto em HD marcando o Pombo na legenda: a HD chega uns segundos depois e não vira outro pedido (a legenda
+        # guardada é a de antes de tirar o @Pombo)
+        foto = dict(de_mim=False, remetente=dono, midia="image", legenda="@5531977776666 seu parente?")
+        m = self.chegar(self.bot_r, self.dobot, self.grupo, "", idade_s=4, **foto)
+        self.assertEqual(m["texto"], "seu parente?")
+        self.assertIsNone(self.chegar(self.bot_r, self.dobot, self.grupo, "", idade_s=1, **foto))
         # conversa direta com o número do bot: tudo, sem marcar; e as rotinas vão para lá (com o JID sem o 9)
         m = self.chegar(self.bot_r, self.dobot, dono, "oi", de_mim=False, nome="Eu")
         self.assertEqual(m["texto"], "oi")
@@ -1627,6 +1633,47 @@ class NumeroDoBot(unittest.TestCase):
         self.w.pausar_para(self.wa_bot)  # já estão pausados: nada novo, mas os de antes continuam anotados
         self.w.religar_de(self.wa_bot)
         self.assertTrue(config.carregar_bot("pombo-zap")["ativo"])
+
+    def test_castigo_para_quem_frita_o_bot(self):
+        cfg = config.carregar_bot("pombo-zap")
+        cfg["whatsapp"].update({"conversas": [self.grupo], "qualquer_pessoa": True,
+                                "por_conversa": {self.grupo: {"castigo": {"mensagens": 3, "minutos": 10,
+                                                                          "duracoes": [10, 20]}}}})
+        config.salvar_bot("pombo-zap", cfg)
+        self.bot_r.cfg = config.carregar_bot("pombo-zap")
+        ze, dono = "5531955556666@s.whatsapp.net", "553188887777@s.whatsapp.net"
+        chama = lambda quem, t="@5531977776666 oi": self.chegar(self.bot_r, self.dobot, self.grupo, t, de_mim=False,
+                                                               remetente=quem, nome="Zé Ruela")
+        for _ in range(3):
+            self.assertTrue(chama(ze))
+        self.assertIsNone(chama(ze, "conversa normal"))  # não chama o bot: não conta
+        n = len(self.f.enviadas(self.dobot))
+        self.assertIsNone(chama(ze))  # a 4ª em 10 min: castigo, com um aviso só
+        self.assertEqual(len(self.f.enviadas(self.dobot)), n + 1)
+        self.assertIn("Zé, fritou demais o pombo: 10 min de castigo", self.f.enviadas(self.dobot)[-1]["text"])
+        self.assertIsNone(chama(ze))  # durante o castigo: calado
+        self.assertEqual(len(self.f.enviadas(self.dobot)), n + 1)
+        for _ in range(5):
+            self.assertTrue(chama(dono))  # o dono nunca fica de castigo
+        # acabou o castigo (10 min): volta; o segundo castigo do dia é o próximo da lista (20 min)
+        est = self.bot_r.estado.ler()["whatsapp"]["castigos"]
+        self.assertEqual(list(est), [f"{self.grupo}|5531955556666"])
+        self.bot_r.estado.atualizar(lambda d: d["whatsapp"]["castigos"][f"{self.grupo}|5531955556666"].update(ate=1))
+        for _ in range(3):
+            self.assertTrue(chama(ze))
+        self.assertIsNone(chama(ze))
+        self.assertIn("20 min de castigo", self.f.enviadas(self.dobot)[-1]["text"])
+        # soltar (pombo bots soltar): volta na hora
+        from pombo.whatsapp import soltar_castigos
+        self.assertEqual(soltar_castigos(self.bot_r.estado, de="+55 31 94444-3333"), [])  # outro número
+        self.assertEqual(len(soltar_castigos(self.bot_r.estado, de="553155556666")), 1)  # sem o 9 também
+        self.assertTrue(chama(ze))
+        # configuração: true = o padrão; campo errado dá erro claro
+        self.assertEqual(config.validar_castigo(True), config.CASTIGO_PADRAO)
+        with self.assertRaises(config.ErroConfig):
+            config.validar_castigo({"mensagens": 1})
+        with self.assertRaises(config.ErroConfig):
+            config.validar_castigo({"duracao": [10]})
 
     def test_desconhecidos_o_ultimo_da_fila(self):
         # bot aberto para quem não está liberado: você fica no bot com "todas", o convidado no bot dele

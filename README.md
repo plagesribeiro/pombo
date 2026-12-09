@@ -286,6 +286,9 @@ pombo whatsapp grupo ligar --bot obra-zap --nome "Obra" --so-o-grupo  # uma past
 - **Ajustes por conversa:** `whatsapp.por_conversa` muda alguns campos do bot numa conversa só (`pasta`, `modelo`,
   `esforco`, `ferramentas_permitidas`, `ferramentas_negadas`, `instrucoes`), pelo JID do grupo ou pelo número:
   `pombo bots editar pombo-zap 'whatsapp.por_conversa={"1203...@g.us": {"pasta": "~/obra", "modelo": "sonnet"}}'`.
+- **Castigo por conversa:** `whatsapp.por_conversa[...].castigo=true` deixa sem resposta, por 10, 20, 30 e depois 60 min,
+  quem chamar o bot mais de 10 vezes em 10 min naquele grupo (o dono nunca). Os números mudam com
+  `{"mensagens": 10, "minutos": 10, "duracoes": [10, 20, 30, 60]}`. Tirar antes: `pombo bots soltar ID [NUMERO]`.
 - **Memória por conversa:** com `whatsapp.memoria_por_conversa=true`, cada conversa ganha um arquivo
   `memorias/<conversa>.md` na pasta do bot, que o Claude lê antes de responder e atualiza depois (quem é quem, o tom do
   grupo, o que foi combinado). Com `permissoes: "lista"`, o Pombo libera só esse arquivo para ele ler e escrever.

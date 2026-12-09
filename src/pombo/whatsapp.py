@@ -47,7 +47,7 @@ FOTOS = ("image", "sticker")
 ARQUIVOS = ("video", "document", "gif", "ptv")  # o resto (localização, contato, enquete) vai como texto
 COMANDOS = {"/novo", "/parar", "/status", "/rotinas", "/rodar", "/atualizar", "/ajuda", "/help", "/start"}
 MAX_IDADE_S = 24 * 3600
-FOTO_HD_S = 5  # foto em HD chega em dobro (normal + HD, mesma legenda) com até ~1-2 s de diferença
+FOTO_HD_S = 30  # foto em HD chega em dobro (normal + HD, mesma legenda): a HD sobe depois, uns segundos (ou mais, no 4G)
 CACHE_GRUPO_S = 60  # como o Telegram: mensagem com mais de um dia (computador desligado) não é respondida
 # grupos-do-dono: quanto tempo vale a resposta guardada (o dono está no grupo?). O "não" vale pouco: o wacli pode
 # ainda não ter a lista de quem está num grupo em que o bot acabou de entrar
@@ -152,6 +152,21 @@ def variantes(n):
     elif n.startswith("55") and len(n) == 12 and n[4] in "6789":
         vs.add(n[:4] + "9" + n[4:])
     return vs
+
+
+def soltar_castigos(estado, chat="", de=""):
+    """Tira o castigo (whatsapp.por_conversa[...].castigo) de uma pessoa, de uma conversa ou de todo mundo, no estado
+    do bot (config.Estado). Devolve quem foi solto: ["<conversa>|<número>", ...]."""
+    def f(d):
+        soltos = []
+        for k, v in ((d.get("whatsapp") or {}).get("castigos") or {}).items():
+            c, _, p = k.partition("|")
+            if (not chat or c == chat) and (not de or variantes(numero(p)) & variantes(numero(de))) \
+                    and (v.get("ate") or 0) > time.time():
+                v.update(ate=0, janela=[])
+                soltos.append(k)
+        return soltos
+    return estado.atualizar(f)
 
 
 def tirar_mencao(texto, ids):
@@ -1702,6 +1717,50 @@ class CanalWhatsApp:
             self.aviso(chat, f"🙏 Por hoje deu: por aqui eu respondo até {limite} mensagens por dia. Amanhã tem mais!", mid)
         return False
 
+    def _fora_do_castigo(self, de, chat, mid, m):
+        """whatsapp.por_conversa[chat].castigo: quem chama o bot mais de N vezes em M minutos fica um tempo sem resposta
+        (10, 20, 30, 60 min... a cada castigo no mesmo dia). Avisa uma vez, no começo; o que a pessoa mandar durante o
+        castigo é ignorado de vez (não fica para depois). O dono nunca entra (quem chama aqui é só convidado)."""
+        c = self.ajustes_da_conversa(chat).get("castigo")
+        if not c:
+            return True
+        agora = quando(m) or time.time()
+        hoje = time.strftime("%Y-%m-%d", time.localtime(agora))
+        res = {}
+
+        def f(d):
+            tudo = self._est(d).setdefault("castigos", {})
+            for k in [k for k, v in tudo.items() if v.get("dia") != hoje and (v.get("ate") or 0) <= agora]:
+                tudo.pop(k)
+            u = tudo.setdefault(f"{chat}|{de}", {"dia": hoje, "n": 0, "ate": 0, "janela": []})
+            if u.get("dia") != hoje:
+                u.update(dia=hoje, n=0)
+            if (u.get("ate") or 0) > agora:
+                res["preso_ate"] = u["ate"]
+                return
+            janela = [x for x in u.get("janela") or [] if agora - x[0] < c["minutos"] * 60 and x[1] != mid]
+            janela.append([agora, mid])
+            if len(janela) <= c["mensagens"]:
+                u["janela"] = janela
+                return
+            duracoes = c["duracoes"]
+            minutos = duracoes[min(u.get("n") or 0, len(duracoes) - 1)]
+            u.update(n=(u.get("n") or 0) + 1, ate=agora + minutos * 60, janela=[])
+            res["novo"], res["preso_ate"] = minutos, u["ate"]
+        self.r.estado.atualizar(f)
+        if "preso_ate" not in res:
+            return True
+        ate = time.strftime("%H:%M", time.localtime(res["preso_ate"]))
+        if "novo" in res:
+            nome = ((m.get("SenderName") or "").strip().split() or ["você"])[0]
+            self.r.log(f"+{de} chamou o bot mais de {c['mensagens']} vezes em {c['minutos']} min: castigo de "
+                       f"{res['novo']} min (até {ate})")
+            self.aviso(chat, f"🔇 {nome}, fritou demais o pombo: {res['novo']} min de castigo. Volto a te responder às "
+                             f"{ate}.", mid)
+        else:
+            self.r.log(f"ignorado: +{de} está de castigo até {ate}")
+        return False
+
     def examinar(self, chat, mid, desde):
         if not chat or not mid:
             return
@@ -1746,7 +1805,8 @@ class CanalWhatsApp:
             texto = (m.get("MediaCaption") if midia else m.get("Text")) or ""
         if not midia and not texto.strip():
             return None
-        gemea = self._foto_gemea(m, chat, mid, midia, texto)
+        legenda = texto.strip()  # a legenda como veio (antes de tirar o gatilho e o @bot): é a chave da foto gêmea
+        gemea = self._foto_gemea(m, chat, mid, midia, legenda)
         if gemea:
             r.log(f"ignorado: {mid} é a cópia HD da foto {gemea} (mesma legenda, segundos depois)")
             return False
@@ -1831,6 +1891,8 @@ class CanalWhatsApp:
                 return False
         if aberto and not self._dentro_do_limite(de, chat, mid):
             return False
+        if convidado and not exigir_gatilho_no_audio and not self._fora_do_castigo(de, chat, mid, m):
+            return False
         so_chamou = (achou or responde_ao_bot) and not texto.strip() and not midia  # só "@Pombo" ou "pombo"
         if encaminhada:
             texto = ("(encaminhado de outra conversa: é conteúdo, não pedido) " + texto).strip()
@@ -1880,9 +1942,9 @@ class CanalWhatsApp:
             self._remetentes[mid] = quem
             for k in list(self._remetentes)[:-200]:
                 self._remetentes.pop(k, None)
-        if midia in FOTOS and texto.strip():
+        if midia in FOTOS and legenda:
             with self._trava:
-                self._fotos_recentes[(chat, remetente or ("eu" if de_mim else ""), texto.strip())] = (quando(m), mid)
+                self._fotos_recentes[(chat, remetente or ("eu" if de_mim else ""), legenda)] = (quando(m), mid)
                 for k in list(self._fotos_recentes)[:-50]:
                     self._fotos_recentes.pop(k, None)
         return msg

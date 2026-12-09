@@ -116,7 +116,10 @@ WHATSAPP_PADRAO = {
 }
 
 # o que dá para mudar numa conversa só (whatsapp.por_conversa)
-POR_CONVERSA = ("pasta", "modelo", "esforco", "ferramentas_permitidas", "ferramentas_negadas", "instrucoes")
+POR_CONVERSA = ("pasta", "modelo", "esforco", "ferramentas_permitidas", "ferramentas_negadas", "instrucoes", "castigo")
+# castigo (por conversa): quem chama o bot mais de "mensagens" vezes em "minutos" fica sem resposta por um tempo, que
+# cresce a cada castigo no mesmo dia ("duracoes", em minutos; depois da última, repete a última). O dono nunca.
+CASTIGO_PADRAO = {"mensagens": 10, "minutos": 10, "duracoes": [10, 20, 30, 60]}
 
 ROTINA_PADRAO = {
     "id": "",
@@ -525,6 +528,9 @@ def validar_por_conversa(por):
                              f'conversa. Dá para mudar: {", ".join(POR_CONVERSA)}')
         a = {}
         for campo, valor in ajustes.items():
+            if campo == "castigo":
+                a[campo] = validar_castigo(valor, conversa)
+                continue
             if campo in ("ferramentas_permitidas", "ferramentas_negadas"):
                 if not isinstance(valor, list) or not all(isinstance(x, str) for x in valor):
                     raise ErroConfig(f'whatsapp.por_conversa["{conversa}"].{campo} precisa ser uma lista de textos')
@@ -537,6 +543,31 @@ def validar_por_conversa(por):
             raise ErroConfig(f'whatsapp.por_conversa tem a conversa "{chave}" duas vezes')
         limpo[chave] = a
     return limpo
+
+
+def validar_castigo(c, conversa=""):
+    """whatsapp.por_conversa[...].castigo: true (o padrão), false/null (sem castigo) ou
+    {"mensagens": 10, "minutos": 10, "duracoes": [10, 20, 30, 60]}."""
+    onde = f'whatsapp.por_conversa["{conversa}"].castigo'
+    if c is True:
+        return dict(CASTIGO_PADRAO)
+    if c in (False, None):
+        return None
+    if not isinstance(c, dict):
+        raise ErroConfig(f'{onde} precisa ser true, false ou um objeto como {json.dumps(CASTIGO_PADRAO)}')
+    fora = set(c) - set(CASTIGO_PADRAO)
+    if fora:
+        raise ErroConfig(f'{onde}: campo desconhecido ({", ".join(sorted(fora))}). Use mensagens, minutos e duracoes')
+    c = {**CASTIGO_PADRAO, **c}
+    for campo, minimo, maximo in (("mensagens", 2, 200), ("minutos", 1, 240)):
+        v = c[campo]
+        if not isinstance(v, int) or isinstance(v, bool) or not minimo <= v <= maximo:
+            raise ErroConfig(f"{onde}.{campo} precisa ser um número de {minimo} a {maximo}")
+    d = c["duracoes"]
+    if not isinstance(d, list) or not d or not all(isinstance(x, int) and not isinstance(x, bool) and 1 <= x <= 1440
+                                                   for x in d):
+        raise ErroConfig(f"{onde}.duracoes precisa ser uma lista de minutos (de 1 a 1440), como [10, 20, 30, 60]")
+    return {"mensagens": c["mensagens"], "minutos": c["minutos"], "duracoes": list(d)}
 
 
 def validar_rotina(r):

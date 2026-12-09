@@ -27,6 +27,7 @@ Uso comum:
                                     cria um grupo só seu para ele (uma pasta por grupo, como no Telegram)
   pombo bots token ID               grava o token do @BotFather (pergunta sem mostrar)
   pombo bots liberar ID USUARIO     libera um ID do Telegram (ou número de WhatsApp) para falar com o bot
+  pombo bots soltar ID [NUMERO]     tira o castigo de quem fritou o bot num grupo (sem número: de todo mundo)
   pombo bots ver ID                 mostra a configuração (JSON, sem token)
   pombo bots editar ID campo=valor  muda qualquer campo (valores em JSON: true, 10, ["a","b"])
   pombo bots pausar|ligar|remover ID
@@ -195,6 +196,12 @@ def cmd_bots(a):
         from .painel import liberar
         r = liberar(a.id, a.pares[0], remover=a.tirar)
         print(f"Usuários liberados: {', '.join(str(x) for x in r['usuarios_permitidos']) or 'nenhum'}")
+        return
+    if acao == "soltar":
+        from .whatsapp import soltar_castigos
+        soltos = soltar_castigos(config.Estado(a.id), de=a.pares[0] if a.pares else "")
+        print(f"Soltei: {', '.join('+' + k.partition('|')[2] for k in soltos)}." if soltos
+              else "Ninguém estava de castigo.")
         return
     if acao in ("pausar", "ligar"):
         cfg = config.carregar_bot(a.id)
@@ -776,7 +783,7 @@ def montar():
     s.set_defaults(fn=cmd_painel)
 
     s = sub.add_parser("bots", help="criar, ver, editar e remover bots")
-    s.add_argument("acao", nargs="?", choices=["listar", "criar", "ver", "editar", "token", "liberar", "pausar", "ligar", "remover"])
+    s.add_argument("acao", nargs="?", choices=["listar", "criar", "ver", "editar", "token", "liberar", "soltar", "pausar", "ligar", "remover"])
     s.add_argument("id", nargs="?")
     s.add_argument("pares", nargs="*", help="campo=valor (editar), token (token) ou ID do Telegram/número (liberar)")
     s.add_argument("--pasta")
