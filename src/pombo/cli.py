@@ -615,6 +615,7 @@ def cmd_integrar(a):
                 "X-Pombo-Conversa": "{conversa}",
                 "X-Pombo-Remetente": "{remetente}",
                 "X-Pombo-Remetente-Nome": "{remetente_nome}",
+                "X-Pombo-Membros": "{membros}",
             },
             "conversas": conversas,
         }

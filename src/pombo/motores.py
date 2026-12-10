@@ -12,15 +12,18 @@ from . import config
 _trava_mcp = threading.Lock()  # dois pedidos do mesmo bot podem começar juntos
 
 
-TROCAS = ("conversa", "remetente", "remetente_nome")
+TROCAS = ("conversa", "remetente", "remetente_nome", "membros")
 
 
 def _trocar(v, ctx):
     if isinstance(v, str):
         for k in TROCAS:
             if "{" + k + "}" in v:
-                valor = str(ctx.get(k) or "")
-                v = v.replace("{" + k + "}", urllib.parse.quote(valor) if k == "remetente_nome" else valor)
+                valor = ctx.get(k)
+                if callable(valor):  # caro de calcular (quem está no grupo): só quando algum MCP usa
+                    valor = valor()
+                valor = str(valor or "")
+                v = v.replace("{" + k + "}", urllib.parse.quote(valor) if k in ("remetente_nome", "membros") else valor)
         return v
     if isinstance(v, dict):
         return {k: _trocar(x, ctx) for k, x in v.items()}
@@ -32,7 +35,8 @@ def _trocar(v, ctx):
 def mcps_da_execucao(mcps, contexto=None):
     """Os MCPs do bot para este pedido. Um MCP com "conversas" só entra nessas conversas (sem contexto, como no
     painel, entra). Nos textos (url, headers, args, env), {conversa}, {remetente} (o WhatsApp de quem falou, só dígitos)
-    e {remetente_nome} viram os valores deste pedido: assim o servidor sabe o grupo e quem falou sem o modelo dizer."""
+    e {remetente_nome} viram os valores deste pedido: assim o servidor sabe o grupo e quem falou sem o modelo dizer.
+    {membros}: quem está no grupo, "Nome=5531...;Outro=5531..." (sem o próprio bot)."""
     ctx = contexto or {}
     conv = str(ctx.get("conversa") or "")
     out = {}

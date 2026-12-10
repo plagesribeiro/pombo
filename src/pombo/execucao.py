@@ -807,6 +807,22 @@ class BotRunner:
                               maquina=self.geral["nome_maquina"], pasta=config.pasta_do_bot(cfg), id=self.id,
                               cli=cli_texto(), extra=extra, maquina_fuso=fuso_local())
 
+    def membros_da_conversa(self, chat):
+        """Quem está no grupo, para os MCPs ({membros}): "Nome=5531...;Outro=5531...", sem o próprio bot. "" fora de
+        grupo ou no Telegram."""
+        f = getattr(self.canal, "pessoas", None)
+        if not f:
+            return ""
+        meus = {str(getattr(self.canal, "meu_numero", "") or ""), str(getattr(self.canal, "meu_lid", "") or "")} - {""}
+        partes = []
+        for p in f(chat) or []:
+            tel = p.get("telefone") or ""
+            if not tel or tel in meus or p.get("lid") in meus:
+                continue
+            nome = " ".join(str(p.get("nome") or "").replace(";", " ").replace("=", " ").split()) or tel
+            partes.append(f"{nome}={tel}")
+        return ";".join(partes)
+
     def rodar_agente(self, prompt, sessao, andamento, avisar=None, cfg=None, permitir=(), contexto=None):
         """Roda o agente. Devolve (resposta, sessao_nova, erro, info). avisar(texto, sessao): chamado a cada linha
         "AVISO: ..." que o agente escreve no meio do trabalho (os subagentes não contam). cfg: a configuração
@@ -1231,7 +1247,7 @@ class BotRunner:
             if trab is not None:
                 avisos.ao_enviar = lambda: self._soltar(trab)
             contexto = {"conversa": str(chat), "remetente": m.get("telefone_de") or "",
-                        "remetente_nome": m.get("nome_de") or ""}
+                        "remetente_nome": m.get("nome_de") or "", "membros": lambda: self.membros_da_conversa(chat)}
             resultado, nova, erro, info = self.rodar_agente(prompt, sessao, andamento, avisar=avisos, cfg=cfg,
                                                             permitir=permitir, contexto=contexto)
             if erro and sessao and not resultado:

@@ -2294,6 +2294,16 @@ class IntegracaoPorConversa(unittest.TestCase):
         self.assertIn("contadebar", motores.mcps_da_execucao(self.MCPS, None), "sem contexto (painel): entra")
         self.assertEqual(motores.mcps_da_execucao({"a": {"command": "x"}}, ctx), {"a": {"command": "x"}})
 
+    def test_membros_so_calculados_quando_usados(self):
+        chamou = []
+        def membros():
+            chamou.append(1)
+            return "Ana Maria=5531999990001;Bob=5531999990002"
+        r = motores._trocar({"a": "{membros}"}, {"membros": membros})
+        self.assertEqual(r["a"], "Ana%20Maria%3D5531999990001%3BBob%3D5531999990002")
+        motores._trocar({"a": "{conversa}"}, {"conversa": "x", "membros": membros})
+        self.assertEqual(len(chamou), 1, "sem {membros} no MCP, não olha o grupo")
+
     def test_comando_usa_arquivo_da_conversa(self):
         cfg = config.validar_bot({"pasta": "~", "mcps": self.MCPS})
         cmd, _ = motores.comando_claude(cfg, config.carregar_geral(), "teste-mcp", "", None,
