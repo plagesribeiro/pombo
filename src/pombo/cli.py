@@ -652,7 +652,8 @@ def cmd_integrar(a):
     if url_entrada or not conversas:
         corpo = json.dumps({"url": url_entrada, "secret": segredo}).encode()
         req = urllib.request.Request(base + info["webhook"], data=corpo, method="PUT",
-                                     headers={"Content-Type": "application/json", "Authorization": "Bearer " + chave})
+                                     headers={"Content-Type": "application/json", "Authorization": "Bearer " + chave,
+                                              "User-Agent": f"pombo/{VERSAO}"})  # Cloudflare barra o do Python (1010)
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
                 avisado = f"o {info['nome']} já sabe para onde mandar ({r.status})"
