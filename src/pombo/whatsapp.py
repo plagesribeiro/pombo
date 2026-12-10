@@ -1291,6 +1291,20 @@ class CanalWhatsApp:
                     self._pendentes.discard(corpo.strip())
         return ids
 
+    def telefone_de(self, chat, remetente):
+        """O WhatsApp (só dígitos) de quem mandou. Remetente em @lid (o WhatsApp esconde o número): procura no grupo.
+        "" se não der para saber. Vai para os MCPs da conversa ({remetente}), nunca para o texto do pedido."""
+        jid = str(remetente or "")
+        if not jid:
+            return ""
+        if not jid.endswith("@lid"):
+            return numero(jid)
+        lid = numero(jid)
+        for p in self.pessoas(chat):
+            if p.get("lid") == lid and p.get("telefone"):
+                return p["telefone"]
+        return ""
+
     def pessoas(self, chat):
         """Quem está no grupo (para marcar), guardado por 10 min. Fora de grupo, ou se o wacli falhar, []."""
         if tipo_de_conversa(chat) != "grupo":
@@ -1900,7 +1914,7 @@ class CanalWhatsApp:
                "chamou": achou,
                "pode_comando": pode_comando, "audio": None, "fotos": [], "arquivos": [], "citada": {},
                "exigir_gatilho": exigir_gatilho_no_audio, "convidado": convidado,
-               "nome_conversa": m.get("ChatName") or ""}
+               "nome_conversa": m.get("ChatName") or "", "telefone_de": self.telefone_de(chat, remetente)}
         anexo = (chat, mid)
         if midia == "audio":
             msg["audio"] = anexo

@@ -49,8 +49,14 @@ Uso comum:
                                     entrada de webhook: POST /entrada/<token> manda na conversa do bot
   pombo entrada listar|ver|url|editar|segredo|testar|pausar|ligar|remover ID
 
+  pombo integrar contadebar --bot B --conversa GRUPO [--chave cdb_pombo_...] [--url https://contadebar.com]
+                                    liga o Conta de Bar a um grupo: o bot lança e divide as contas pelo grupo e o
+                                    que muda pelo app vem para o grupo (chave em contadebar.com → Perfil → Pombo)
+  pombo integrar contadebar --bot B --tirar GRUPO    desliga num grupo
+
   pombo geral [campo=valor]         nome do computador, como os bots chamam você, seu ID do Telegram
   pombo log [ID] [-n 80]            últimas linhas do log
+  pombo uso [--dias 7] [--agora]    quanto cada conversa gastou (tokens, custo) e o limite da conta do Claude
   pombo testar ID "texto"           roda um pedido como se fosse você (resposta no Telegram)
   pombo migrar                      converte a configuração de uma versão antiga
   pombo servico publicar            painel no celular, pelo Tailscale
@@ -277,6 +283,19 @@ def cmd_geral(a):
         g = config.salvar_geral(g)
         print("Configuração geral atualizada.")
     mostrar_json(g)
+
+
+def cmd_uso(a):
+    from . import uso
+    if a.agora:
+        f = uso.foto_da_conta()
+        if not f:
+            sair("não consegui ler o uso da conta agora (sem login do Claude Code por arquivo, sem rede ou limite de "
+                 "consultas; tente em alguns minutos)")
+    r = uso.resumo(a.dias)
+    if a.json:
+        return mostrar_json(r)
+    print(uso.texto(r, limite=a.n))
 
 
 def cmd_log(a):
@@ -536,6 +555,119 @@ def cmd_whatsapp_grupo(a, w):
     config.salvar_bot(a.bot, cfg)
     print(f'Pronto: o bot "{a.bot}" conversa no grupo {jid}. Num grupo só seu, é só escrever, sem gatilho; '
           "se entrar mais alguém, ele volta a exigir o gatilho.")
+
+
+# ---------------------------------------------------------------- integrações (apps que conversam com o Pombo)
+
+INTEGRACOES = {
+    "contadebar": {
+        "nome": "Conta de Bar",
+        "url": "https://contadebar.com",
+        "mcp": "/api/mcp",
+        "webhook": "/api/pombo/webhook",
+        "prefixo_chave": "cdb_pombo_",
+        "assinatura_header": "X-CDB-Signature",
+        "timestamp_header": "X-CDB-Timestamp",
+    },
+}
+
+
+def cmd_integrar(a):
+    """Liga um app às conversas de um bot, nos dois sentidos:
+    - o bot usa o MCP do app só nessas conversas, com {conversa} e {remetente} nos cabeçalhos (o app sabe o grupo e
+      quem falou sem o modelo dizer);
+    - uma entrada de webhook (conversa "*") recebe o que muda pelo app e manda no grupo certo; o endereço e o segredo
+      dela vão para o app pela chave."""
+    import secrets
+    info = INTEGRACOES[a.app]
+    nome_mcp = a.app
+    try:
+        cfg = config.carregar_bot(a.bot)
+    except config.ErroConfig as e:
+        sair(str(e))
+    canal = cfg.get("canal") or "telegram"
+    norm = (lambda c: config.id_de_conversa(c)) if canal == "whatsapp" else str
+    mcps = dict(cfg.get("mcps") or {})
+    atual = dict(mcps.get(nome_mcp) or {})
+    base = (a.url or (atual.get("url") or "").rsplit("/api/", 1)[0] or info["url"]).rstrip("/")
+    chave = (a.chave or "").strip()
+    if not chave:
+        auth = (atual.get("headers") or {}).get("Authorization") or ""
+        chave = auth.replace("Bearer ", "").strip()
+    if not chave.startswith(info["prefixo_chave"]):
+        sair(f"faltou a chave do {info['nome']} (--chave {info['prefixo_chave']}...): crie em {base} → Perfil → Pombo")
+    conversas = [str(c) for c in atual.get("conversas") or []]
+    for c in a.conversa or []:
+        c = norm(c)
+        if c not in conversas:
+            conversas.append(c)
+    for c in a.tirar or []:
+        c = norm(c)
+        conversas = [x for x in conversas if x != c]
+    if not conversas:
+        mcps.pop(nome_mcp, None)
+    else:
+        mcps[nome_mcp] = {
+            "type": "http",
+            "url": base + info["mcp"],
+            "headers": {
+                "Authorization": "Bearer " + chave,
+                "X-Pombo-Conversa": "{conversa}",
+                "X-Pombo-Remetente": "{remetente}",
+                "X-Pombo-Remetente-Nome": "{remetente_nome}",
+            },
+            "conversas": conversas,
+        }
+    cfg["mcps"] = mcps
+    if cfg.get("permissoes") == "lista":
+        regra = "mcp__" + nome_mcp
+        perm = [x for x in cfg.get("ferramentas_permitidas") or [] if x != regra]
+        cfg["ferramentas_permitidas"] = perm + ([regra] if conversas else [])
+    try:
+        config.salvar_bot(a.bot, cfg)
+    except config.ErroConfig as e:
+        sair(str(e))
+    # o caminho de volta: entrada de webhook com a conversa no JSON
+    eid = f"{a.app}-{a.bot}"[:40]
+    geral = config.carregar_geral()
+    todas = config.carregar_entradas()
+    segredo = None
+    if conversas:
+        e = {"nome": f"{info['nome']} ({a.bot})", "bot": a.bot, "conversa": "*", "conversas": conversas,
+             "modo": "direto", "assinatura_header": info["assinatura_header"],
+             "timestamp_header": info["timestamp_header"]}
+        try:
+            config.salvar_entrada(eid, {**{k: v for k, v in (todas.get(eid) or {}).items() if not k.startswith("_")}, **e})
+        except config.ErroConfig as err:
+            sair(str(err))
+        segredo = config.segredo_da_entrada(eid)["segredo"]
+        if not segredo:
+            segredo = "whsec_" + secrets.token_urlsafe(32)
+            config.gravar_segredo_entrada(eid, segredo)
+    elif eid in todas:
+        config.remover_entrada(eid)
+    url_entrada = config.url_da_entrada(eid, geral) if conversas and geral.get("entradas_url") else None
+    avisado = "sem endereço público (pombo geral entradas_url=https://...): o app não consegue avisar o grupo"
+    if url_entrada or not conversas:
+        corpo = json.dumps({"url": url_entrada, "secret": segredo}).encode()
+        req = urllib.request.Request(base + info["webhook"], data=corpo, method="PUT",
+                                     headers={"Content-Type": "application/json", "Authorization": "Bearer " + chave})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                avisado = f"o {info['nome']} já sabe para onde mandar ({r.status})"
+        except urllib.error.HTTPError as err:
+            avisado = f"o {info['nome']} recusou o endereço ({err.code}: {err.read().decode(errors='replace')[:200]})"
+        except (urllib.error.URLError, OSError) as err:
+            avisado = f"não consegui falar com o {info['nome']} ({err})"
+    if a.json:
+        return mostrar_json({"bot": a.bot, "conversas": conversas, "entrada": eid if conversas else None,
+                             "webhook": avisado})
+    if conversas:
+        print(f"{info['nome']} ligado no bot {a.bot}: {', '.join(conversas)}.")
+        print(f"Volta (app → grupo): entrada {eid}; {avisado}.")
+        print("Reinicie para valer: pombo atualizar --sem-baixar --reiniciar")
+    else:
+        print(f"{info['nome']} desligado do bot {a.bot}. {avisado}.")
 
 
 def _ler_segredo(a):
@@ -858,9 +990,26 @@ def montar():
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_entrada)
 
+    s = sub.add_parser("integrar", help="liga um app (hoje: o Conta de Bar) às conversas de um bot")
+    s.add_argument("app", choices=list(INTEGRACOES))
+    s.add_argument("--bot", required=True)
+    s.add_argument("--conversa", action="append", help="o grupo (JID 1203...@g.us); pode repetir")
+    s.add_argument("--tirar", action="append", help="desliga neste grupo; pode repetir")
+    s.add_argument("--chave", help="a chave do app (no Conta de Bar: Perfil → Pombo). Sem ela, usa a que já está")
+    s.add_argument("--url", help="endereço do app (padrão: https://contadebar.com)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_integrar)
+
     s = sub.add_parser("geral", help="configuração geral deste computador")
     s.add_argument("pares", nargs="*")
     s.set_defaults(fn=cmd_geral)
+
+    s = sub.add_parser("uso", help="quanto cada conversa gastou (tokens, custo) e o limite da conta do Claude")
+    s.add_argument("--dias", type=int, default=7)
+    s.add_argument("-n", type=int, default=15, help="quantas conversas mostrar")
+    s.add_argument("--agora", action="store_true", help="lê o uso da conta agora (senão, a última foto)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_uso)
 
     s = sub.add_parser("log", help="últimas linhas do log")
     s.add_argument("id", nargs="?")

@@ -8,6 +8,7 @@ Tudo fica numa pasta de configuração por máquina (fora de qualquer repositór
   segredos.json         tokens dos bots (permissão só do usuário)
   estado/<id>.json      offset do Telegram (ou checkpoint do WhatsApp), conversas, último horário de cada rotina
   execucoes/<id>.jsonl  histórico de pedidos e rotinas
+  uso/AAAA-MM.jsonl     tokens e custo de cada pedido (por conversa); uso/conta.jsonl: o limite da conta, de 30 em 30 min
   logs/<id>.log         log de cada bot (logs/geral.log para o serviço)
   anexos/<id>/          fotos, áudios e arquivos recebidos
   mcp/<id>.json         MCPs extras do bot, gerado a partir do bots/<id>.json
@@ -144,7 +145,9 @@ ENTRADA_PADRAO = {
     "nome": "",
     "ativa": True,
     "bot": "",
-    "conversa": "",                 # WhatsApp: JID do grupo (1203...@g.us) ou número; Telegram: o ID do chat
+    "conversa": "",                 # WhatsApp: JID do grupo (1203...@g.us) ou número; Telegram: o ID do chat.
+                                    # "*" = a conversa vem no JSON (campo "conversa") e tem que estar em "conversas"
+    "conversas": [],                # com conversa "*": as conversas que o remetente pode escolher
     "modo": "direto",               # "direto": manda o campo de texto como está; "bot": o bot recebe o JSON e responde
     "prompt": "",                   # modo bot: o que fazer com o que chegou (vazio = um resumo curto para a conversa)
     "campo_texto": "texto",         # modo direto: o campo do JSON com a mensagem pronta
@@ -194,7 +197,7 @@ def arq_bot(bot_id):
 
 
 def garantir_pastas():
-    for p in ("bots", "estado", "execucoes", "logs", "anexos", "mcp"):
+    for p in ("bots", "estado", "execucoes", "logs", "anexos", "mcp", "uso"):
         os.makedirs(caminho(p), exist_ok=True)
 
 
@@ -374,6 +377,9 @@ def validar_bot(cfg):
     for nome, srv in cfg["mcps"].items():
         if not isinstance(srv, dict) or not (srv.get("command") or srv.get("url")):
             raise ErroConfig(f'o MCP "{nome}" precisa de "command" (programa local) ou "url" (servidor remoto)')
+        # "conversas": o MCP só entra nessas conversas (e os textos podem ter {conversa}, {remetente}...: motores.py)
+        if "conversas" in srv and (not isinstance(srv["conversas"], list) or not all(isinstance(x, (str, int)) for x in srv["conversas"])):
+            raise ErroConfig(f'"conversas" do MCP "{nome}" precisa ser uma lista de conversas')
     for campo in ("ativo", "conectores_claude_ai", "so_mcps_do_bot", "chrome", "ignorar_triviais"):
         cfg[campo] = bool(cfg[campo])
     for campo in ("nova_sessao_apos_horas", "tempo_maximo_min"):
@@ -756,9 +762,18 @@ def validar_entrada(e, eid="", conferir_bot=True):
             raise ErroConfig(f'não existe bot "{e["bot"]}". Bots: {", ".join(listar_ids()) or "nenhum"}')
         canal = (ler_json(arq_bot(e["bot"]), {}) or {}).get("canal") or "telegram"
     conversa = str(e["conversa"] if e["conversa"] is not None else "").strip()
-    if not conversa:
+    if not isinstance(e["conversas"], list):
+        raise ErroConfig("conversas precisa ser uma lista")
+    if conversa == "*":
+        if not e["conversas"]:
+            raise ErroConfig('com conversa "*", diga em "conversas" quais conversas o remetente pode escolher')
+        e["conversas"] = [id_de_conversa(str(c)) if canal == "whatsapp" else str(c) for c in e["conversas"]]
+        e["conversa"] = "*"
+    elif not conversa:
         raise ErroConfig("faltou a conversa (o grupo do WhatsApp, como 1203...@g.us, ou o ID do chat do Telegram)")
-    if canal == "whatsapp":
+    if conversa == "*":
+        pass
+    elif canal == "whatsapp":
         e["conversa"] = id_de_conversa(conversa)
     elif conferir_bot:
         try:

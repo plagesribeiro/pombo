@@ -46,8 +46,11 @@ pombo entrada criar ID --bot B --conversa 1203...@g.us [--modo direto|bot] [--pr
 pombo entrada segredo ID --stdin      # segredo HMAC do remetente pela entrada padrão (--gerar cria um; --tirar)
 pombo entrada url|ver|testar|pausar|ligar|remover ID
 pombo entrada editar ID campo=valor   # ex.: modo=bot, mencoes.Ana=5531..., timestamp_header=
+pombo integrar contadebar --bot B --conversa 1203...@g.us [--chave cdb_pombo_...]   # Conta de Bar no grupo (MCP + volta)
+pombo integrar contadebar --bot B --tirar 1203...@g.us
 
 pombo log ID -n 80                    # últimas linhas do log do bot
+pombo uso [--dias 7] [--agora]        # gasto por conversa (tokens, custo equivalente) e o limite da conta do Claude
 pombo geral usuario_nome=Ana          # como os bots chamam o usuário
 pombo geral meu_id_telegram=123456789 # bots novos já nascem liberados para este ID
 pombo painel                          # endereço do painel web
@@ -200,6 +203,10 @@ imprimir. A URL tem o token: mande só para quem precisa cadastrar.
 - O receptor é separado do painel: `127.0.0.1:<entradas_porta>` (padrão 47941; `0` desliga), só `POST /entrada/<token>`.
   É o único que pode ir para a internet: publique só `/entrada` (Tailscale Funnel em 443/8443/10000 com `--set-path=/entrada`,
   ou um Cloudflare Tunnel) e grave o endereço em `pombo geral entradas_url=https://...`. Nunca publique o painel.
+- `conversa: "*"` + `conversas: [...]`: a conversa vem no JSON (campo `conversa`, tem que estar na lista) e o JSON pode
+  trazer `mencoes` também. É o que o `pombo integrar` usa (um app, vários grupos).
+- MCP de um bot com `"conversas": [...]` só entra nessas conversas; `{conversa}`, `{remetente}` (WhatsApp de quem
+  falou, só dígitos) e `{remetente_nome}` nos textos do MCP viram os valores do pedido (motores.mcps_da_execucao).
 - Entrada nova vale na hora (sem reiniciar). O receptor só existe a partir da versão 0.12.0 do serviço: se
   `pombo entrada testar` disser que ele não respondeu, rode `pombo atualizar`.
 

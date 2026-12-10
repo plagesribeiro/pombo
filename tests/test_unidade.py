@@ -2221,3 +2221,109 @@ class EntradasDeWebhook(unittest.TestCase):
             self.assertEqual(chamar("POST", f"/entrada/{token}", b'{"texto": "oi", "id": "h1"}'), 202)
         finally:
             ent.parar()
+
+
+class UsoPorConversa(unittest.TestCase):
+    def setUp(self):
+        import shutil
+        from pombo import uso
+        self.uso = uso
+        shutil.rmtree(config.caminho("uso"), ignore_errors=True)
+
+    def test_tokens_uma_vez_por_mensagem(self):
+        cont, vistos = {}, set()
+        msg = {"type": "assistant", "message": {"id": "m1", "usage": {"input_tokens": 3, "output_tokens": 10,
+                                                                      "cache_read_input_tokens": 1000}}}
+        self.uso.contar_tokens(msg, cont, vistos)
+        self.uso.contar_tokens(msg, cont, vistos)  # o mesmo id em outro evento (outro bloco de conteúdo)
+        self.uso.contar_tokens({"type": "user", "message": {"usage": {"input_tokens": 99}}}, cont, vistos)
+        self.uso.contar_tokens({"type": "assistant", "parent_tool_use_id": "t", "message": {
+            "id": "m2", "usage": {"output_tokens": 5, "cache_creation_input_tokens": 7}}}, cont, vistos)  # subagente
+        self.assertEqual(cont, {"entrada": 3, "saida": 15, "cache_lida": 1000, "cache_criada": 7})
+
+    def test_custo_e_a_diferenca_na_sessao_e_resumo_por_conversa(self):
+        u = self.uso
+        tok = {"entrada": 1, "saida": 100, "cache_lida": 5000, "cache_criada": 0}
+        u.registrar("zap", "grupo@g.us", "Tropa", "mensagem", None, "s1", {"custo_usd": 0.5, "tokens": tok})
+        u.registrar("zap", "grupo@g.us", "Tropa", "mensagem", None, "s1", {"custo_usd": 0.8, "tokens": tok})
+        u.registrar("zap", "ana@s", "Ana", "mensagem", None, "s2", {"custo_usd": 0.2, "tokens": tok})
+        u.registrar("zap", "eu", "", "rotina", "vigia", "s3", {"custo_usd": 0.1, "tokens": {}})
+        u.registrar("zap", "grupo@g.us", "Tropa", "mensagem", None, "s1", {"custo_usd": 0.1, "tokens": {}})  # recomeçou
+        u._anexar("conta.jsonl", {"quando": "2000-01-01 00:00:00", "semana_pct": 90})  # fora do período
+        for p in (10, 14, 2, 6):  # 10 -> 14 (+4), renovou (2), 2 -> 6 (+4)
+            u._anexar("conta.jsonl", {"quando": f"{__import__('datetime').datetime.now():%Y-%m-%d %H:%M:%S}",
+                                      "semana_pct": p, "extra_ligado": False, "extra_usado": None})
+        r = u.resumo(7)
+        self.assertAlmostEqual(r["total_usd"], 1.2)
+        c = {x["conversa"]: x for x in r["conversas"]}
+        self.assertAlmostEqual(c["Tropa"]["custo_usd"], 0.9)  # 0.5 + 0.3 + 0.1
+        self.assertEqual(c["Tropa"]["execucoes"], 3)
+        self.assertEqual(c["Tropa"]["tokens"]["cache_lida"], 10000)
+        self.assertIn("zap · rotina vigia", c)
+        self.assertEqual(r["semana"]["subiu"], 8)
+        self.assertAlmostEqual(c["Tropa"]["semana_pct_max"], 6.0)  # 8 pontos × 75% do gasto
+        self.assertEqual(r["semana"]["agora"], 6)
+        self.assertFalse(r["extra"]["ligado"])
+        t = u.texto(r)
+        self.assertIn("- Tropa: US$ 0.90 (75%, ≤6.0% da semana), 3 execuções", t)
+        self.assertIn("Créditos extras: nada usado (desligados)", t)
+
+    def test_sem_login_nao_tira_foto(self):
+        self.assertIsNone(self.uso.foto_da_conta())  # o HOME dos testes não tem ~/.claude/.credentials.json
+
+
+class IntegracaoPorConversa(unittest.TestCase):
+    """MCP de um app só em algumas conversas, com a conversa e quem falou nos cabeçalhos (motores.py), e a entrada
+    de webhook que escolhe o grupo pelo JSON (entradas.py, conversa "*")."""
+
+    MCPS = {"contadebar": {"type": "http", "url": "https://app/api/mcp", "conversas": ["120363000000000001@g.us"],
+                           "headers": {"Authorization": "Bearer k", "X-Pombo-Conversa": "{conversa}",
+                                       "X-Pombo-Remetente": "{remetente}", "X-Pombo-Remetente-Nome": "{remetente_nome}"}},
+            "agenda": {"command": "x"}}
+
+    def test_mcp_so_nas_conversas_dele_e_com_quem_falou(self):
+        ctx = {"conversa": "120363000000000001@g.us", "remetente": "5531999990000", "remetente_nome": "Zé Ninguém"}
+        m = motores.mcps_da_execucao(self.MCPS, ctx)
+        self.assertEqual(m["contadebar"]["headers"]["X-Pombo-Conversa"], "120363000000000001@g.us")
+        self.assertEqual(m["contadebar"]["headers"]["X-Pombo-Remetente"], "5531999990000")
+        self.assertEqual(m["contadebar"]["headers"]["X-Pombo-Remetente-Nome"], "Z%C3%A9%20Ningu%C3%A9m")
+        self.assertNotIn("conversas", m["contadebar"])
+        self.assertIn("agenda", m)
+        outro = motores.mcps_da_execucao(self.MCPS, {"conversa": "999@g.us"})
+        self.assertEqual(set(outro), {"agenda"})
+        self.assertIn("contadebar", motores.mcps_da_execucao(self.MCPS, None), "sem contexto (painel): entra")
+        self.assertEqual(motores.mcps_da_execucao({"a": {"command": "x"}}, ctx), {"a": {"command": "x"}})
+
+    def test_comando_usa_arquivo_da_conversa(self):
+        cfg = config.validar_bot({"pasta": "~", "mcps": self.MCPS})
+        cmd, _ = motores.comando_claude(cfg, config.carregar_geral(), "teste-mcp", "", None,
+                                        contexto={"conversa": "120363000000000001@g.us", "remetente": "55"})
+        arq = cmd[cmd.index("--mcp-config") + 1]
+        self.assertIn("teste-mcp-", os.path.basename(arq))
+        with open(arq, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["mcpServers"]["contadebar"]["headers"]["X-Pombo-Remetente"], "55")
+        with self.assertRaises(config.ErroConfig):
+            config.validar_bot({"pasta": "~", "mcps": {"x": {"url": "u", "conversas": "um"}}})
+
+    def test_entrada_escolhe_o_grupo_pelo_json(self):
+        from pombo import entradas
+        if config.existe("casa-zap"):
+            config.remover_bot("casa-zap")
+        config.salvar_bot("casa-zap", {"pasta": "~", "canal": "whatsapp", "usuarios_permitidos": ["5531999990000"],
+                                       "whatsapp": {"meu_numero": False, "conversas": ["120363000000000001@g.us"],
+                                                    "gatilho": "", "gatilho_sempre": False, "prefixo": ""}})
+        with self.assertRaises(config.ErroConfig):
+            config.salvar_entrada("varios", {"bot": "casa-zap", "conversa": "*"})
+        e = config.salvar_entrada("varios", {"bot": "casa-zap", "conversa": "*",
+                                             "conversas": ["120363000000000001@g.us", "120363000000000002@g.us"]})
+        self.assertEqual(e["conversa"], "*")
+        self.assertEqual(entradas.conversa_do_corpo(e, {"conversa": "120363000000000002@g.us"}), "120363000000000002@g.us")
+        self.assertIsNone(entradas.conversa_do_corpo(e, {"conversa": "999@g.us"}))
+        self.assertIsNone(entradas.conversa_do_corpo(e, {}))
+        rec = entradas.Entradas()
+        tok = config.segredo_da_entrada("varios")["token"]
+        status, _ = rec.receber(tok, {}, json.dumps({"texto": "oi", "conversa": "999@g.us"}).encode())
+        self.assertEqual(status, 400)
+        status, _ = rec.receber(tok, {}, json.dumps({"id": "1", "texto": "oi", "conversa": "120363000000000002@g.us"}).encode())
+        self.assertEqual(status, 202)
+        config.remover_entrada("varios")

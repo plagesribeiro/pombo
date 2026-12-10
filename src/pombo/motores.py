@@ -1,17 +1,72 @@
 """Como chamar o agente. Hoje só o Claude Code (`claude -p`); outro motor entra aqui com o mesmo formato."""
+import hashlib
 import json
 import os
 import shutil
 import threading
+import time
+import urllib.parse
 
 from . import config
 
 _trava_mcp = threading.Lock()  # dois pedidos do mesmo bot podem começar juntos
 
 
-def comando_claude(cfg, geral, bot_id, sistema, sessao, permitir=()):
+TROCAS = ("conversa", "remetente", "remetente_nome")
+
+
+def _trocar(v, ctx):
+    if isinstance(v, str):
+        for k in TROCAS:
+            if "{" + k + "}" in v:
+                valor = str(ctx.get(k) or "")
+                v = v.replace("{" + k + "}", urllib.parse.quote(valor) if k == "remetente_nome" else valor)
+        return v
+    if isinstance(v, dict):
+        return {k: _trocar(x, ctx) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_trocar(x, ctx) for x in v]
+    return v
+
+
+def mcps_da_execucao(mcps, contexto=None):
+    """Os MCPs do bot para este pedido. Um MCP com "conversas" só entra nessas conversas (sem contexto, como no
+    painel, entra). Nos textos (url, headers, args, env), {conversa}, {remetente} (o WhatsApp de quem falou, só dígitos)
+    e {remetente_nome} viram os valores deste pedido: assim o servidor sabe o grupo e quem falou sem o modelo dizer."""
+    ctx = contexto or {}
+    conv = str(ctx.get("conversa") or "")
+    out = {}
+    for nome, srv in (mcps or {}).items():
+        lista = [str(x) for x in (srv.get("conversas") or [])]
+        if lista and contexto is not None and conv not in lista:
+            continue
+        out[nome] = _trocar({k: v for k, v in srv.items() if k != "conversas"}, ctx)
+    return out
+
+
+def _arquivo_mcp(bot_id, mcps):
+    """O arquivo com os MCPs deste pedido. Igual para todos os pedidos (o caso comum): <bot>.json. Com valores da
+    conversa: um arquivo por conteúdo (<bot>-<hash>.json), apagado depois de 2 dias sem uso."""
+    texto = json.dumps({"mcpServers": mcps}, ensure_ascii=False, sort_keys=True)
+    h = hashlib.sha1(texto.encode()).hexdigest()[:12]
+    arq = config.caminho("mcp", f"{bot_id}-{h}.json")
+    pasta = os.path.dirname(arq)
+    with _trava_mcp:
+        config.gravar_json(arq, {"mcpServers": mcps}, privado=True)
+        try:
+            for f in os.listdir(pasta):
+                c = os.path.join(pasta, f)
+                if f.startswith(bot_id + "-") and c != arq and time.time() - os.path.getmtime(c) > 2 * 86400:
+                    os.remove(c)
+        except OSError:
+            pass
+    return arq
+
+
+def comando_claude(cfg, geral, bot_id, sistema, sessao, permitir=(), contexto=None):
     """Monta o comando e as variáveis de ambiente para um `claude -p` deste bot. O prompt vai pelo stdin.
-    permitir: regras que o Pombo libera sempre no modo "lista" (ex.: o arquivo de memória da conversa)."""
+    permitir: regras que o Pombo libera sempre no modo "lista" (ex.: o arquivo de memória da conversa).
+    contexto: {"conversa", "remetente", "remetente_nome"} deste pedido (veja mcps_da_execucao)."""
     claude = shutil.which(geral.get("claude") or "claude") or geral.get("claude") or "claude"
     cmd = [claude, "-p", "--output-format", "stream-json", "--verbose", "--append-system-prompt", sistema]
     if sessao:
@@ -44,9 +99,13 @@ def comando_claude(cfg, geral, bot_id, sistema, sessao, permitir=()):
         if os.path.isdir(p):
             cmd += ["--plugin-dir", p]
     if cfg["mcps"] or cfg["so_mcps_do_bot"]:
-        arq = config.caminho("mcp", bot_id + ".json")
-        with _trava_mcp:
-            config.gravar_json(arq, {"mcpServers": cfg["mcps"]}, privado=True)
+        mcps = mcps_da_execucao(cfg["mcps"], contexto)
+        if mcps == cfg["mcps"]:
+            arq = config.caminho("mcp", bot_id + ".json")
+            with _trava_mcp:
+                config.gravar_json(arq, {"mcpServers": mcps}, privado=True)
+        else:
+            arq = _arquivo_mcp(bot_id, mcps)
         cmd += ["--mcp-config", arq]
         if cfg["so_mcps_do_bot"]:
             cmd += ["--strict-mcp-config"]

@@ -26,6 +26,12 @@ Notas da sua instalação (máquinas, pendências) ficam no `CLAUDE.local.md`, q
   (`estado/_entradas.json`, com dedupe pelo `id`) e entrega pelo bot (`direto`: o texto como está, com
   `responder(..., formatar=False)`; `bot`: `BotRunner.processar_entrada`). Configuração em `entradas.json`
   (`config.validar_entrada`) e o token/segredo em `segredos-entradas.json`.
+- `src/pombo/motores.py`: o comando do `claude -p`. `mcps_da_execucao`: MCP com `"conversas"` só nelas e
+  `{conversa}`/`{remetente}`/`{remetente_nome}` trocados pelos valores do pedido (arquivo `mcp/<bot>-<hash>.json`).
+- `pombo integrar contadebar` (cli.py, `INTEGRACOES`): MCP do Conta de Bar num grupo + entrada `conversa: "*"` pra volta.
+- `src/pombo/uso.py`: gasto por conversa (tokens e custo de cada execução em `uso/AAAA-MM.jsonl`, nunca cortado) e
+  uma foto do limite da conta do Claude de 30 em 30 min (`uso/conta.jsonl`, pelo `api/oauth/usage`, sem gastar token).
+  `pombo uso` resume.
 - `src/pombo/cli.py`: linha de comando. `src/pombo/instalar.py`: systemd/launchd/Windows, comando no PATH, Tailscale e skill.
 - `src/pombo/atualizar.py`: `pombo atualizar` (git pull + aviso em `atualizacao.json`); o serviço reinicia a si mesmo
   quando nenhum bot está ocupado (`os.execv`; no Windows sai com código 75 e a tarefa religa) e avisa no Telegram.

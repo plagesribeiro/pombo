@@ -17,7 +17,7 @@ import time
 import traceback
 import urllib.parse
 
-from . import config, motores, registro
+from . import config, motores, registro, uso
 from .rotinas import descrever_agenda, interpretar_checagem
 
 RAIZ = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -807,18 +807,20 @@ class BotRunner:
                               maquina=self.geral["nome_maquina"], pasta=config.pasta_do_bot(cfg), id=self.id,
                               cli=cli_texto(), extra=extra, maquina_fuso=fuso_local())
 
-    def rodar_agente(self, prompt, sessao, andamento, avisar=None, cfg=None, permitir=()):
+    def rodar_agente(self, prompt, sessao, andamento, avisar=None, cfg=None, permitir=(), contexto=None):
         """Roda o agente. Devolve (resposta, sessao_nova, erro, info). avisar(texto, sessao): chamado a cada linha
         "AVISO: ..." que o agente escreve no meio do trabalho (os subagentes não contam). cfg: a configuração
-        ajustada para esta conversa ou rotina (padrão: a do bot)."""
+        ajustada para esta conversa ou rotina (padrão: a do bot). contexto: a conversa e quem falou, para os MCPs
+        (motores.mcps_da_execucao)."""
         cfg = cfg or self.cfg
         pasta = config.pasta_do_bot(cfg)
         if not os.path.isdir(pasta):
             return "", sessao, f"a pasta {pasta} não existe", {}
-        cmd, env = motores.comando_claude(cfg, self.geral, self.id, self.sistema(cfg), sessao, permitir)
+        cmd, env = motores.comando_claude(cfg, self.geral, self.id, self.sistema(cfg), sessao, permitir, contexto)
         n = getattr(self._local, "n", 0)
         arq_erros = config.caminho("logs", self.id + "-agente-erros" + (f"-{n + 1}" if n else "") + ".log")
-        info = {"custo_usd": None, "negadas": []}
+        info = {"custo_usd": None, "negadas": [], "tokens": {}}
+        vistos = set()
         trab = getattr(self._local, "trab", None)
         if trab is None:  # chamado fora de um trabalhador (testes): um Trabalho só para guardar o processo
             trab = Trabalho("avulso", sessao=sessao)
@@ -840,6 +842,7 @@ class BotRunner:
                     nova = d.get("session_id") or nova
                     trab.sessao_viva = nova
                     if d.get("type") == "assistant":
+                        uso.contar_tokens(d, info["tokens"], vistos)
                         do_agente = not d.get("parent_tool_use_id")  # o resto é de um subagente
                         for c in (d.get("message") or {}).get("content", []):
                             if c.get("type") == "tool_use":
@@ -1078,7 +1081,8 @@ class BotRunner:
                     mapa.pop(k)
         self.estado.atualizar(guardar)
 
-    def registrar(self, inicio, tipo, pedido, resposta, erro, info, sessao, rotina=None):
+    def registrar(self, inicio, tipo, pedido, resposta, erro, info, sessao, rotina=None, chat=None, nome=""):
+        uso.registrar(self.id, chat, nome, tipo, rotina, sessao, info, inicio)
         registro.registrar_execucao(self.id, {
             "inicio": dt.datetime.fromtimestamp(inicio).strftime("%Y-%m-%d %H:%M:%S"),
             "duracao_s": round(time.time() - inicio, 1), "tipo": tipo, "rotina": rotina,
@@ -1226,12 +1230,14 @@ class BotRunner:
             avisos = Avisos(self, chat, mid)
             if trab is not None:
                 avisos.ao_enviar = lambda: self._soltar(trab)
+            contexto = {"conversa": str(chat), "remetente": m.get("telefone_de") or "",
+                        "remetente_nome": m.get("nome_de") or ""}
             resultado, nova, erro, info = self.rodar_agente(prompt, sessao, andamento, avisar=avisos, cfg=cfg,
-                                                            permitir=permitir)
+                                                            permitir=permitir, contexto=contexto)
             if erro and sessao and not resultado:
                 self.log(f"falha retomando a conversa ({erro}); tentando conversa nova")
                 resultado, nova, erro, info = self.rodar_agente(prompt, None, andamento, avisar=avisos, cfg=cfg,
-                                                                permitir=permitir)
+                                                                permitir=permitir, contexto=contexto)
             deu_erro = bool(erro and not resultado)
 
             def atual(d):
@@ -1248,12 +1254,13 @@ class BotRunner:
         resultado = tirar_avisos(resultado, avisos.enviados)
         if not resultado and avisos.enviados and not erro:
             # a última coisa que o agente escreveu foi um aviso, que já foi: nada mais a mandar
-            self.registrar(inicio, "mensagem", prompt, "(só avisos)", erro, info, nova)
+            self.registrar(inicio, "mensagem", prompt, "(só avisos)", erro, info, nova, chat=chat,
+                           nome=m.get("nome_conversa") or "")
             self.log(f"respondido só com {len(avisos.enviados)} aviso(s)")
             return
         enviado, n_arq = self.enviar_resultado(chat, resultado, erro, info, nova, mid, restrito=bool(m.get("convidado")),
                                                cfg=cfg)
-        self.registrar(inicio, "mensagem", prompt, enviado, erro, info, nova)
+        self.registrar(inicio, "mensagem", prompt, enviado, erro, info, nova, chat=chat, nome=m.get("nome_conversa") or "")
         self.log(f"respondido ({len(enviado)} caracteres, {n_arq} arquivos)" + (f"; erro: {erro}" if erro else ""))
 
     def processar_rotina(self, rid, manual=False):
@@ -1292,7 +1299,8 @@ class BotRunner:
         andamento = SemAndamento() if r["silenciosa"] else self.canal.andamento(
             chat, None, inicio=f"⏰ {r['nome']}: começando…", prefixo=f"⏰ {r['nome']}: ")
         try:
-            resultado, nova, erro, info = self.rodar_agente(prompt, sessao, andamento, cfg=cfg)
+            resultado, nova, erro, info = self.rodar_agente(prompt, sessao, andamento, cfg=cfg,
+                                                            contexto={"conversa": str(chat)})
         finally:
             andamento.fim()
 
@@ -1303,12 +1311,12 @@ class BotRunner:
         resultado = tirar_avisos(resultado, [])  # numa rotina, um "AVISO:" vira texto normal da resposta
         if r["silenciosa"] and not erro and sem_novidade(resultado):
             self.log(f'rotina "{r["nome"]}": sem novidade, nada enviado')
-            self.registrar(inicio, "rotina", r["prompt"], "SEM_NOVIDADE (nada enviado)", None, info, nova, rid)
+            self.registrar(inicio, "rotina", r["prompt"], "SEM_NOVIDADE (nada enviado)", None, info, nova, rid, chat=chat)
             return
         # a conversa da rotina NÃO vira a conversa atual do chat: a próxima mensagem continua a conversa de antes (que
         # vê o resultado da rotina no histórico); só responder (citar) a mensagem da rotina continua a rotina
         enviado, _ = self.enviar_resultado(chat, resultado, erro, info, nova, cabecalho=f"⏰ **{r['nome']}**\n\n")
-        self.registrar(inicio, "rotina", r["prompt"], enviado, erro, info, nova, rid)
+        self.registrar(inicio, "rotina", r["prompt"], enviado, erro, info, nova, rid, chat=chat)
         self.log(f'rotina "{r["nome"]}" terminou' + (f" com erro: {erro}" if erro else ""))
 
 
@@ -1322,16 +1330,17 @@ class BotRunner:
         prompt = ENTRADA.format(nome=pedido["nome"], prompt=(pedido.get("prompt") or PROMPT_PADRAO).strip(),
                                 dados=dados, canal=self.canal.nome)
         self.log(f'entrada "{pedido["nome"]}" começando')
-        resultado, nova, erro, info = self.rodar_agente(prompt, None, SemAndamento(), cfg=self.cfg_da_conversa(chat))
+        resultado, nova, erro, info = self.rodar_agente(prompt, None, SemAndamento(), cfg=self.cfg_da_conversa(chat),
+                                                        contexto={"conversa": str(chat)})
         resultado = tirar_avisos(resultado, [])
         if not erro and sem_novidade(resultado):
             self.log(f'entrada "{pedido["nome"]}": sem novidade, nada enviado')
-            self.registrar(inicio, "entrada", prompt, "SEM_NOVIDADE (nada enviado)", None, info, nova)
+            self.registrar(inicio, "entrada", prompt, "SEM_NOVIDADE (nada enviado)", None, info, nova, chat=chat)
             return
         if pedido.get("mencoes"):
             resultado = aplicar_mencoes(resultado, pedido["mencoes"], quem_esta_no_grupo(self, chat))
         enviado, _ = self.enviar_resultado(chat, resultado, erro, info, nova, restrito=True)
-        self.registrar(inicio, "entrada", prompt, enviado, erro, info, nova)
+        self.registrar(inicio, "entrada", prompt, enviado, erro, info, nova, chat=chat)
         self.log(f'entrada "{pedido["nome"]}" terminou' + (f" com erro: {erro}" if erro else ""))
 
 

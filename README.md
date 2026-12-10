@@ -431,6 +431,19 @@ Por padrão, cada bot enxerga as mesmas ferramentas do seu Claude Code. No paine
   [extensão Claude in Chrome](https://claude.ai/chrome) conectada na mesma conta do Claude Code;
 - ver **quais MCPs ele enxerga** (botão que roda `claude mcp list` na pasta do bot).
 
+**MCP só em algumas conversas, sabendo quem falou.** Um MCP do bot pode ter `"conversas": ["1203...@g.us"]`: ele só
+entra nos pedidos dessas conversas. E nos textos dele (`url`, `headers`, `args`, `env`), `{conversa}`, `{remetente}`
+(o WhatsApp de quem mandou a mensagem, só dígitos) e `{remetente_nome}` viram os valores do pedido. Assim um app sabe
+de qual grupo e de quem veio cada chamada sem depender do modelo dizer.
+
+### Integrações (apps que conversam com o Pombo)
+
+`pombo integrar contadebar --bot B --conversa 1203...@g.us --chave cdb_pombo_...` liga o
+[Conta de Bar](https://contadebar.com) a um grupo, nos dois sentidos: o bot lança e divide as contas do rolê pelo
+grupo (o MCP do app, só nesse grupo e com quem falou), e o que alguém muda pelo app chega no grupo (uma entrada de
+webhook com `conversa: "*"`, cujo endereço e segredo o comando já cadastra no app). A chave sai no app, em Perfil →
+Pombo. `--tirar GRUPO` desliga.
+
 Para separar contas de verdade (por exemplo, pessoal e trabalho), use **Avançado → Variáveis de ambiente**. Com
 `{"CLAUDE_CONFIG_DIR": "~/.claude-trabalho"}`, o bot usa outro login do Claude Code, com outros MCPs e conectores.
 Faça o login dessa conta uma vez com `CLAUDE_CONFIG_DIR=~/.claude-trabalho claude`.
@@ -476,6 +489,7 @@ pombo entrada criar ID --bot B --conversa C   entrada de webhook (POST de fora v
 pombo entrada listar|ver|url|editar|segredo|testar|pausar|ligar|remover ID
 pombo geral campo=valor               configuração deste computador
 pombo log [ID] [-n 80]                últimas linhas do log
+pombo uso [--dias 7] [--agora]        gasto por conversa (tokens, custo) e o limite da conta do Claude (não gasta token)
 pombo testar ID "texto"               roda um pedido como se fosse você
 pombo atualizar [--reiniciar]        baixa a versão nova, reinicia sozinho e avisa no Telegram
 pombo servico instalar|remover|reiniciar|status|publicar|despublicar

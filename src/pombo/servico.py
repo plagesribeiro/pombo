@@ -10,7 +10,7 @@ import threading
 import time
 import traceback
 
-from . import atualizar, config, registro, rotinas
+from . import atualizar, config, registro, rotinas, uso
 from .execucao import BotRunner
 
 
@@ -156,6 +156,7 @@ class Servico:
                 self.agendar()
             except Exception:
                 log("erro no agendador:\n" + traceback.format_exc())
+            uso.talvez_foto()  # o uso da conta do Claude, de 30 em 30 min (não gasta token)
             time.sleep(20)
 
     # ---------------------------------------------------------------- atualização (pombo atualizar)

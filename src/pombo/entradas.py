@@ -91,6 +91,13 @@ def conferir_assinatura(entrada, segredo, corpo, cabecalhos, agora=None):
     return "assinatura não confere"
 
 
+def conversa_do_corpo(entrada, dados):
+    """Entrada com conversa "*": a conversa vem no JSON (campo "conversa") e precisa estar em "conversas"."""
+    c = str(dados.get("conversa") or "").strip() if isinstance(dados, dict) else ""
+    lista = [str(x) for x in entrada.get("conversas") or []]
+    return c if c and c in lista else None
+
+
 # ---------------------------------------------------------------- menções
 
 def _chave(nome):
@@ -238,6 +245,9 @@ class Entradas:
             dados = json.loads(corpo.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             return 400, {"erro": "o corpo precisa ser JSON"}
+        if entrada["conversa"] == "*" and conversa_do_corpo(entrada, dados) is None:
+            self._anotar(eid, False, "recusado: conversa fora da lista", chave="recusas")
+            return 400, {"erro": 'o campo "conversa" precisa ser uma das conversas da entrada'}
         ident = dados.get(entrada["campo_id"]) if isinstance(dados, dict) else None
         ident = str(ident) if ident not in (None, "") else ""
         if entrada["modo"] == "direto":
@@ -357,15 +367,23 @@ class Entradas:
         if not r:
             return "repetir", f'o bot "{e["bot"]}" não está ligado'
         dados = item["dados"]
+        conversa, mencoes = e["conversa"], e["mencoes"]
+        if conversa == "*":
+            conversa = conversa_do_corpo(e, dados)
+            if conversa is None:
+                return "desistir", "a conversa do JSON não está na lista da entrada"
+            extra = dados.get("mencoes") if isinstance(dados, dict) else None
+            if isinstance(extra, dict):
+                mencoes = {**mencoes, **{str(k): str(v) for k, v in extra.items() if str(v).isdigit()}}
         if e["modo"] == "direto":
             texto = dados.get(e["campo_texto"]) if isinstance(dados, dict) else None
             if not isinstance(texto, str) or not texto.strip():
                 return "desistir", f'sem o campo "{e["campo_texto"]}"'
-            texto = aplicar_mencoes(texto, e["mencoes"], quem_esta_no_grupo(r, e["conversa"]))
-            r.canal.responder(e["conversa"], texto, formatar=False)
+            texto = aplicar_mencoes(texto, mencoes, quem_esta_no_grupo(r, conversa))
+            r.canal.responder(conversa, texto, formatar=False)
             return "ok", "entregue na conversa"
-        pedido = {"entrada": item["entrada"], "nome": e["nome"], "conversa": e["conversa"], "prompt": e["prompt"],
-                  "mencoes": e["mencoes"], "dados": dados}
+        pedido = {"entrada": item["entrada"], "nome": e["nome"], "conversa": conversa, "prompt": e["prompt"],
+                  "mencoes": mencoes, "dados": dados}
         if self.servico:
             r.fila.put(("entrada", pedido))
             return "ok", "entregue ao bot (a resposta dele vai para a conversa)"
