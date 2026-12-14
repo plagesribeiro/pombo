@@ -1032,6 +1032,7 @@ class Reacao:
         self.canal, self.chat, self.mid, self.remetente = canal, chat, mid, remetente
         self.etapas = etapas  # False: só o 👀 (cada troca de reação também chega no celular do dono do número)
         self.erro = False
+        self.final = ""  # a resposta é só uma reação (REAGIR:): no fim, fica este emoji em vez de sumir
         self._cond = threading.Condition()
         # ja_reagida: a mensagem esperou na fila com um ⏳, que também precisa sair no fim
         self._desejada, self._enviada, self._fechar, self._ultima = "👀", (ja_reagida or None), False, 0.0
@@ -1075,7 +1076,7 @@ class Reacao:
 
     def concluir(self):
         with self._cond:
-            self._desejada, self._fechar = ("⚠️" if self.erro else ""), True
+            self._desejada, self._fechar = ("⚠️" if self.erro else self.final), True
             self._cond.notify()
         self._thread.join(60)  # as trocas saem em ordem, e a última (tirar a reação, ou o ⚠️) é a que fica
 
@@ -1326,6 +1327,16 @@ class CanalWhatsApp:
         reacao = self._a_concluir.pop(mid, None)
         if reacao:
             reacao.concluir()
+
+    def reagir_final(self, chat, mid, emoji):
+        """A resposta é uma reação (linha REAGIR:): a reação de "trabalhando" vira esse emoji no fim, em vez de sumir.
+        Sem reação esperando (reacoes=nenhuma), reage direto."""
+        reacao = self._a_concluir.get(mid)
+        if reacao:
+            reacao.final = emoji
+            return True
+        self.anotar_enviada(self.wa.reagir(chat, mid, emoji, self._remetentes.get(mid)))
+        return True
 
     def concluir(self, mid):
         """Fim do pedido (mesmo sem resposta, ou com erro antes dela): tira a reação que ficou esperando."""

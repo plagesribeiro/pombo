@@ -464,6 +464,56 @@ class Paralelos(unittest.TestCase):
         self.assertIn("Esta é a mensagem [3]", prompts[0])
         self.assertEqual(respostas, [(4, "Feito!"), (2, "fundo trocado"), (3, "chapéu também")])
 
+    def test_so_reacao_nao_manda_texto(self):
+        from unittest import mock
+        from pombo import execucao
+        r = self.runner(paralelos=2)
+        m = self.msg(2, "vou lá fazer agora")[1]
+        reacoes, respostas = [], []
+        r.canal.reagir_final = lambda c, mid, e: reacoes.append((mid, e)) or True
+        with mock.patch.object(r.canal, "responder", side_effect=lambda c, t, a=None, **k: respostas.append((a, t)) or []), \
+                mock.patch.object(r.canal, "andamento", return_value=execucao.SemAndamento()), \
+                mock.patch.object(r, "rodar_agente", return_value=("REAGIR: 👍", "S-NOVA", None, {})):
+            r.processar_mensagem(m, execucao.Trabalho("mensagem", 7, "S-ATUAL"))
+        self.assertEqual((reacoes, respostas), ([(2, "👍")], []))
+        self.assertIn("REAGIR:", r.sistema())
+
+    def test_lote_reacao_numa_e_texto_na_outra(self):
+        from unittest import mock
+        from pombo import execucao
+        r = self.runner(paralelos=2)
+        m = self.msg(2, "valeu")[1]
+        m["lote"] = [m, self.msg(3, "e o tempo amanhã?")[1]]
+        reacoes, respostas = [], []
+        r.canal.reagir_final = lambda c, mid, e: reacoes.append((mid, e)) or True
+        resultado = "RESPONDER_A: 1\nREAGIR: 🙏\nRESPONDER_A: 2\nSol o dia todo"
+        with mock.patch.object(r.canal, "responder", side_effect=lambda c, t, a=None, **k: respostas.append((a, t)) or []), \
+                mock.patch.object(r.canal, "andamento", return_value=execucao.SemAndamento()), \
+                mock.patch.object(r, "rodar_agente", return_value=(resultado, "S-NOVA", None, {})):
+            r.processar_mensagem(m, execucao.Trabalho("mensagem", 7, "S-ATUAL"))
+        self.assertEqual(reacoes, [(2, "🙏")])
+        self.assertEqual(respostas, [(3, "Sol o dia todo")])
+
+    def test_reacao_sem_canal_que_reage_vira_texto(self):
+        from unittest import mock
+        from pombo import execucao
+        r = self.runner(paralelos=2)  # Telegram: sem reagir_final
+        respostas = []
+        with mock.patch.object(r.canal, "responder", side_effect=lambda c, t, a=None, **k: respostas.append((a, t)) or []), \
+                mock.patch.object(r.canal, "andamento", return_value=execucao.SemAndamento()), \
+                mock.patch.object(r, "rodar_agente", return_value=("REAGIR: 😂", "S-NOVA", None, {})):
+            r.processar_mensagem(self.msg(2, "kkkkkk demais")[1], execucao.Trabalho("mensagem", 7, "S-ATUAL"))
+        self.assertEqual(respostas, [(2, "😂")])
+        self.assertNotIn("REAGIR:", r.sistema())
+
+    def test_tirar_reacao(self):
+        from pombo import execucao
+        f = execucao.tirar_reacao
+        self.assertEqual(f("REAGIR: 👍"), ("", "👍"))
+        self.assertEqual(f("*REAGIR:* 😂\nboa!"), ("boa!", "😂"))
+        self.assertEqual(f("REAGIR: joinha"), ("", ""))  # só emoji vale
+        self.assertEqual(f("nada aqui"), ("nada aqui", ""))
+
     def test_dividir_respostas(self):
         from pombo import execucao
         f = execucao.dividir_respostas

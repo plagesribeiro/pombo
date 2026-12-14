@@ -42,6 +42,9 @@ AVISOS = """
 Pedido rápido: responda numa mensagem só, no fim. Pedido demorado (muitas etapas, pesquisa longa, gerar imagem): antes de começar, mande um aviso curto numa linha sozinha começando com "AVISO:" (ex.: "AVISO: Vou olhar isso e te respondo quando terminar."). Cada linha AVISO: vai na hora para {usuario}, como resposta à mensagem dele, enquanto você continua trabalhando: no máximo {n} por pedido, com pelo menos {intervalo} s entre eles (os de mais são descartados). Depois, a resposta final vem normal, sem repetir o aviso. Depois do aviso, {usuario} pode mandar outras mensagens: elas são atendidas em paralelo, em outra conversa.
 Subagentes (ferramenta Agent): evite ao máximo. O que dá para você mesmo fazer, faça sem delegar; use um só quando houver trabalho pesado e independente que realmente ganhe com isso. Nunca rode subagente em segundo plano: passe sempre run_in_background: false e espere o resultado neste mesmo pedido (resultado em segundo plano se perde quando o pedido termina). A resposta de cada subagente vai sozinha para {usuario}, com a marca "Subagente respondeu isso"; na resposta final, não repita o relatório dele: só o que faltou e a conclusão."""
 
+REAGIR_TXT = """
+Mensagem que não precisa de resposta (a pessoa avisa que vai fazer ou já fez algo, agradece, concorda, confirma, ri, comenta sem perguntar nem pedir nada): não responda com texto. Escreva só uma linha "REAGIR: <emoji>" (ex.: "REAGIR: 👍", "REAGIR: 😂", "REAGIR: 🙏") e o Pombo só reage na mensagem, sem mandar nada. Não encha a conversa: se ninguém ganha nada com a resposta, reaja. Na dúvida se a pessoa espera uma resposta, responda."""
+
 NOVIDADES = "\n\nNovidades encontradas pelo checador:\n{novidades}"
 CHECAR_S = 60            # tempo máximo do comando `checar` de uma rotina
 NOVIDADES_MAX = 20000    # o que o checador escreve vai cortado nesse tamanho
@@ -145,7 +148,8 @@ Como responder ao lote:
 como resposta àquela mensagem. O que vier antes do primeiro RESPONDER_A sai como resposta à mensagem [{n}].
 - Vários pedidos sobre o mesmo trabalho (ex.: mudanças na mesma imagem): faça uma vez só, juntando todos, em cima da \
 versão mais recente. Se dois se contradizem, vale o mais recente.
-- Mensagem que não pede nada (risada, comentário) não precisa de resposta."""
+- Mensagem que não pede nada (risada, comentário, "vou fazer", "valeu") não precisa de resposta: no máximo uma \
+reação ("RESPONDER_A: N" e, na linha seguinte, "REAGIR: <emoji>")."""
 
 
 def arquivo_de_memoria(pasta, chat):
@@ -250,6 +254,19 @@ LINHA_AVISO = re.compile(r"(?m)^[ \t>*_]*AVISO[*_]*:[*_]*[ \t]*(\S.*?)[ \t*_]*$"
 
 
 RESPONDER_A = r"(?mi)^[ \t*_]*RESPONDER_A:[ \t]*\[?(\d+)\]?[ \t*_]*$"
+
+
+LINHA_REAGIR = re.compile(r"(?m)^[ \t>*_]*REAGIR[*_]*:[*_]*[ \t]*(\S+?)[ \t*_]*$\n?")
+
+
+def tirar_reacao(texto):
+    """'REAGIR: 👍' numa linha sozinha: a resposta (ou parte dela) é uma reação na mensagem. -> (texto_sem, emoji)
+    Vale a primeira; só emoji (sem letra nem número), senão a linha sai e é ignorada."""
+    emoji = ""
+    for e in LINHA_REAGIR.findall(texto or ""):
+        if not emoji and len(e) <= 10 and not re.search(r"[A-Za-z0-9]", e):
+            emoji = e
+    return LINHA_REAGIR.sub("", texto or "").strip(), emoji
 
 
 def dividir_respostas(texto, n):
@@ -863,6 +880,8 @@ class BotRunner:
         arq = config.resolver(cfg, cfg.get("instrucoes_arquivo"))
         if arq and os.path.isfile(arq):  # lido a cada pedido: dá para editar sem reiniciar
             extra += f"\n\nInstruções do arquivo {arq}:\n" + config.ler_texto(arq).strip()
+        if hasattr(self.canal, "reagir_final"):
+            extra = REAGIR_TXT + extra
         if cfg.get("avisos_max"):
             extra = AVISOS.format(usuario=usuario, n=cfg["avisos_max"], intervalo=cfg["avisos_intervalo_s"]) + extra
         return SISTEMA.format(usuario=usuario, Usuario=usuario[:1].upper() + usuario[1:], bot=cfg["nome"],
@@ -1058,6 +1077,7 @@ class BotRunner:
         do computador, mesmo com o agente proibido de ler fora da pasta."""
         restrito = restrito or self.cfg["permissoes"] == "lista"
         resultado = self.aplicar_agendamentos(chat, resultado)
+        resultado = LINHA_REAGIR.sub("", resultado or "")  # reação fora de um pedido (rotina, entrada): só sai
         arquivos = [opcoes_do_arquivo(a) for a in re.findall(r"(?m)^\s*ENVIAR_ARQUIVO:\s*(.+?)\s*$", resultado or "")]
         texto = re.sub(r"(?m)^\s*ENVIAR_ARQUIVO:.*$\n?", "", resultado or "").strip()
         if erro and not texto:
@@ -1398,13 +1418,42 @@ class BotRunner:
             partes_resp = dividir_respostas(resultado, len(lote)) or [(len(lote), "")]
             for k, (n, parte) in enumerate(partes_resp):
                 ultima = k == len(partes_resp) - 1
+                parte, emoji = tirar_reacao(parte)
+                if emoji:
+                    if self.reagir_em(chat, lote[n - 1].get("id"), emoji):
+                        enviado = (enviado + f"\n\n(reação {emoji} na mensagem {n})").strip()
+                        if not parte and not (ultima and erro):
+                            continue
+                    else:
+                        parte = parte or emoji
                 t, a = self.enviar_resultado(chat, parte, erro if ultima else None, info if ultima else {}, nova,
                                              lote[n - 1].get("id"), restrito=restrito, cfg=cfg, vazio_ok=True)
                 enviado, n_arq = (enviado + "\n\n" + t).strip(), n_arq + a
         else:
+            resultado, emoji = tirar_reacao(resultado)
+            if emoji:
+                if self.reagir_em(chat, mid, emoji):
+                    if not resultado and not erro:  # não precisava de resposta: só a reação, nada de texto
+                        self.registrar(inicio, "mensagem", prompt, f"(só reação {emoji})", erro, info, nova, chat=chat,
+                                       nome=m.get("nome_conversa") or "")
+                        self.log(f"respondido só com a reação {emoji}")
+                        return
+                else:  # canal sem reação: o emoji vai como texto
+                    resultado = resultado or emoji
             enviado, n_arq = self.enviar_resultado(chat, resultado, erro, info, nova, mid, restrito=restrito, cfg=cfg)
         self.registrar(inicio, "mensagem", prompt, enviado, erro, info, nova, chat=chat, nome=m.get("nome_conversa") or "")
         self.log(f"respondido ({len(enviado)} caracteres, {n_arq} arquivos)" + (f"; erro: {erro}" if erro else ""))
+
+    def reagir_em(self, chat, mid, emoji):
+        """Deixa a reação na mensagem (no lugar da de "trabalhando"). False se o canal não reage (o Telegram)."""
+        reagir = getattr(self.canal, "reagir_final", None)
+        if not reagir or not mid:
+            return False
+        try:
+            return bool(reagir(chat, mid, emoji))
+        except Exception as e:
+            self.log(f"não deu para reagir com {emoji} ({e})")
+            return False
 
     def processar_rotina(self, rid, manual=False):
         inicio = time.time()

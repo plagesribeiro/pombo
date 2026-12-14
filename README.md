@@ -190,6 +190,10 @@ responde tudo de uma vez, numa resposta só ou uma parte para cada mensagem (lin
 a mensagem N), e a reação sai de todas, mesmo das que ele não respondeu. Num grupo onde várias pessoas pedem mudanças
 na mesma imagem, sai uma versão com todas, não uma fila de edições.
 
+**Mensagem que não pede resposta ganha só uma reação (WhatsApp):** "vou lá fazer", "valeu", "kkkk", um comentário
+solto. Em vez de responder com texto, o agente escreve uma linha `REAGIR: 👍` e o bot só reage na mensagem. Num
+lote, cada mensagem pode ganhar a sua (`RESPONDER_A: N` e, embaixo, `REAGIR: 😂`). No Telegram o emoji sai como texto.
+
 A conversa recomeça sozinha depois de 6 horas parada (ajustável). O que o bot deve saber sempre vai no `CLAUDE.md` da
 pasta dele, como em qualquer sessão do Claude Code, ou no campo **Instruções** do painel.
 
