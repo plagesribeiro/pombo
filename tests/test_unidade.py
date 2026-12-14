@@ -506,6 +506,21 @@ class Paralelos(unittest.TestCase):
         self.assertEqual(respostas, [(2, "😂")])
         self.assertNotIn("REAGIR:", r.sistema())
 
+    def test_emoji_solto_vira_reacao(self):
+        from unittest import mock
+        from pombo import execucao
+        r = self.runner(paralelos=2)
+        reacoes, respostas, prompts = [], [], []
+        r.canal.reagir_final = lambda c, mid, e: reacoes.append((mid, e)) or True
+        with mock.patch.object(r.canal, "responder", side_effect=lambda c, t, a=None, **k: respostas.append((a, t)) or []), \
+                mock.patch.object(r.canal, "andamento", return_value=execucao.SemAndamento()), \
+                mock.patch.object(r, "rodar_agente", side_effect=lambda p, *a, **k: prompts.append(p) or
+                                  ("🕊️", "S-NOVA", None, {})):
+            r.processar_mensagem(self.msg(2, "KAKAKAKAKAKAK")[1], execucao.Trabalho("mensagem", 7, "S-ATUAL"))
+        self.assertEqual((reacoes, respostas), ([(2, "🕊️")], []))
+        self.assertIn("REAGIR:", prompts[0])
+        self.assertEqual(execucao.so_emoji("ok 👍"), "")
+
     def test_tirar_reacao(self):
         from pombo import execucao
         f = execucao.tirar_reacao

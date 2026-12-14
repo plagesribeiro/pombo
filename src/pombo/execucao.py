@@ -43,7 +43,9 @@ Pedido rápido: responda numa mensagem só, no fim. Pedido demorado (muitas etap
 Subagentes (ferramenta Agent): evite ao máximo. O que dá para você mesmo fazer, faça sem delegar; use um só quando houver trabalho pesado e independente que realmente ganhe com isso. Nunca rode subagente em segundo plano: passe sempre run_in_background: false e espere o resultado neste mesmo pedido (resultado em segundo plano se perde quando o pedido termina). A resposta de cada subagente vai sozinha para {usuario}, com a marca "Subagente respondeu isso"; na resposta final, não repita o relatório dele: só o que faltou e a conclusão."""
 
 REAGIR_TXT = """
-Mensagem que não precisa de resposta (a pessoa avisa que vai fazer ou já fez algo, agradece, concorda, confirma, ri, comenta sem perguntar nem pedir nada): não responda com texto. Escreva só uma linha "REAGIR: <emoji>" (ex.: "REAGIR: 👍", "REAGIR: 😂", "REAGIR: 🙏") e o Pombo só reage na mensagem, sem mandar nada. Não encha a conversa: se ninguém ganha nada com a resposta, reaja. Na dúvida se a pessoa espera uma resposta, responda."""
+Mensagem que não precisa de resposta (risada como "kkkk", a pessoa avisa que vai fazer ou já fez algo, agradece, concorda, confirma, comenta sem perguntar nem pedir nada): não responda com texto. Escreva só uma linha "REAGIR: <emoji>" (ex.: "REAGIR: 👍", "REAGIR: 😂", "REAGIR: 🙏") e o Pombo só reage na mensagem, sem mandar nada. Vale mesmo que antes, nesta conversa, você tenha respondido coisas assim com texto ou com um emoji solto: agora é só a reação. Não encha a conversa: se ninguém ganha nada com a resposta, reaja. Na dúvida se a pessoa espera uma resposta, responda."""
+
+REAGIR_LEMBRETE = "\n\n(Se esta mensagem não pede resposta, como risada ou comentário, responda só com a linha REAGIR: <emoji>.)"
 
 NOVIDADES = "\n\nNovidades encontradas pelo checador:\n{novidades}"
 CHECAR_S = 60            # tempo máximo do comando `checar` de uma rotina
@@ -267,6 +269,18 @@ def tirar_reacao(texto):
         if not emoji and len(e) <= 10 and not re.search(r"[A-Za-z0-9]", e):
             emoji = e
     return LINHA_REAGIR.sub("", texto or "").strip(), emoji
+
+
+def so_emoji(texto):
+    """Resposta que é só emoji (ex.: '😂', '🕊️🤐'): vira reação com o primeiro. -> emoji ou ''."""
+    t = (texto or "").strip()
+    if not t or len(t) > 12 or re.search(r"[\w\s.,!?;:()\[\]\"'`*/\\-]", t):
+        return ""
+    fim = 1
+    while fim < len(t) and (t[fim] in "\ufe0f\u20e3" or "\U0001F3FB" <= t[fim] <= "\U0001F3FF"
+                            or t[fim] == "\u200d" or t[fim - 1] == "\u200d"):
+        fim += 1
+    return t[:fim]
 
 
 def dividir_respostas(texto, n):
@@ -1359,6 +1373,8 @@ class BotRunner:
                                 "Não entendi esse tipo de mensagem. Manda texto, áudio, foto ou arquivo.", mid)
                 return
             prompt = f"Mensagem de {usuario} ({canal.nome}): " + "\n".join(partes or ["(sem texto)"])
+            if hasattr(canal, "reagir_final"):
+                prompt += REAGIR_LEMBRETE
             if extras:
                 prompt += "\n\n" + "\n".join(extras)
             memoria = self.preparar_memoria(cfg, m)
@@ -1419,6 +1435,8 @@ class BotRunner:
             for k, (n, parte) in enumerate(partes_resp):
                 ultima = k == len(partes_resp) - 1
                 parte, emoji = tirar_reacao(parte)
+                if not emoji and hasattr(self.canal, "reagir_final") and so_emoji(parte):
+                    parte, emoji = "", so_emoji(parte)
                 if emoji:
                     if self.reagir_em(chat, lote[n - 1].get("id"), emoji):
                         enviado = (enviado + f"\n\n(reação {emoji} na mensagem {n})").strip()
@@ -1431,6 +1449,8 @@ class BotRunner:
                 enviado, n_arq = (enviado + "\n\n" + t).strip(), n_arq + a
         else:
             resultado, emoji = tirar_reacao(resultado)
+            if not emoji and hasattr(self.canal, "reagir_final") and so_emoji(resultado):
+                resultado, emoji = "", so_emoji(resultado)  # emoji solto como texto: melhor como reação
             if emoji:
                 if self.reagir_em(chat, mid, emoji):
                     if not resultado and not erro:  # não precisava de resposta: só a reação, nada de texto
