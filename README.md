@@ -184,6 +184,12 @@ paralelo com o resto. Uma mensagem sem citar espera o pedido anterior do mesmo c
 demorado (já mandou o aviso, ou roda há mais de 90 s): aí ela é atendida numa conversa nova, em paralelo, e a
 resposta do pedido demorado chega depois, citando o pedido.
 
+**O que chega enquanto ele trabalha vai junto:** as mensagens do mesmo chat que esperaram na fila (⏳) não rodam uma
+por vez. Quando o bot libera, todas vão num pedido só: a mais recente é o pedido e as outras vão numeradas. Ele
+responde tudo de uma vez, numa resposta só ou uma parte para cada mensagem (linha `RESPONDER_A: N`, que sai citando
+a mensagem N), e a reação sai de todas, mesmo das que ele não respondeu. Num grupo onde várias pessoas pedem mudanças
+na mesma imagem, sai uma versão com todas, não uma fila de edições.
+
 A conversa recomeça sozinha depois de 6 horas parada (ajustável). O que o bot deve saber sempre vai no `CLAUDE.md` da
 pasta dele, como em qualquer sessão do Claude Code, ou no campo **Instruções** do painel.
 

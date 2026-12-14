@@ -425,16 +425,52 @@ class Paralelos(unittest.TestCase):
             if not e:
                 break
             ids.append((e[0][1]["id"], e[1].sessao))
-        # 1 continua a conversa atual; 2 (sem citar, mesmo chat) espera; 3 cita outra conversa e roda junto;
-        # 4 cita uma resposta da conversa atual, que está rodando: espera; e o limite de 3 segura o 5
+        # 1 continua a conversa atual e leva junto (lote) o 2 (sem citar, mesmo chat) e o 4 (cita uma resposta da
+        # conversa atual); 3 cita outra conversa e roda à parte; o 5 é de outro chat
         self.assertEqual(ids, [(1, "S-ATUAL"), (3, "S-VELHA")] + [(5, None)])
-        self.assertEqual([i[1]["id"] for i in r.fila.itens], [2, 4])
-        # o 1 terminou: o 2 entra (continua a conversa atual); o 4 (mesma sessão) continua esperando
-        r.rodando.pop(1)
-        r.rodando.pop(5)
+        self.assertEqual(r.fila.itens, [])
+        primeiro = r.rodando[1]
+        self.assertEqual(primeiro.sessao, "S-ATUAL")
+
+    def test_lote_so_junta_o_que_chegou_esperando(self):
+        r = self.runner(paralelos=2)
+        r.fila.put(self.msg(1))
         e = self.escolher(r)
-        self.assertEqual((e[0][1]["id"], e[1].sessao), (2, "S-ATUAL"))
-        self.assertIsNone(self.escolher(r))
+        self.assertNotIn("lote", e[0][1])  # sozinho na fila: roda na hora, sem lote
+        for item in (self.msg(2), self.msg(3, citada=60), self.msg(4, citada=50), self.msg(5, chat=8)):
+            r.fila.put(item)
+        self.assertEqual(self.escolher(r)[0][1]["id"], 4)  # cita outra conversa: roda à parte
+        r.rodando.pop(1)  # o 1 terminou: o 2 e o 3 (mesma conversa) vão juntos, num pedido só
+        e = self.escolher(r)
+        self.assertEqual([x["id"] for x in e[0][1]["lote"]], [2, 3])
+        self.assertEqual([i[1]["id"] for i in r.fila.itens], [5])
+
+    def test_lote_responde_cada_mensagem(self):
+        from unittest import mock
+        from pombo import execucao
+        r = self.runner(paralelos=2)
+        m = self.msg(2, "muda o fundo")[1]
+        m["lote"] = [m, self.msg(3, "e põe um chapéu")[1], self.msg(4, "kkkk boa")[1]]
+        prompts, respostas = [], []
+        resultado = "Feito!\nRESPONDER_A: 1\nfundo trocado\nRESPONDER_A: 2\nchapéu também"
+        with mock.patch.object(r.canal, "responder", side_effect=lambda c, t, a=None, **k: respostas.append((a, t)) or []), \
+                mock.patch.object(r.canal, "andamento", return_value=execucao.SemAndamento()), \
+                mock.patch.object(r, "rodar_agente", side_effect=lambda p, *a, **k: prompts.append(p) or
+                                  (resultado, "S-NOVA", None, {})):
+            r.processar_mensagem(m, execucao.Trabalho("mensagem", 7, "S-ATUAL"))
+        self.assertIn("kkkk boa", prompts[0].split("\n")[0])  # a mais recente é o pedido
+        self.assertIn("[1] ", prompts[0])
+        self.assertIn("muda o fundo", prompts[0])
+        self.assertIn("Esta é a mensagem [3]", prompts[0])
+        self.assertEqual(respostas, [(4, "Feito!"), (2, "fundo trocado"), (3, "chapéu também")])
+
+    def test_dividir_respostas(self):
+        from pombo import execucao
+        f = execucao.dividir_respostas
+        self.assertEqual(f("tudo junto", 3), [(3, "tudo junto")])
+        self.assertEqual(f("antes\nRESPONDER_A: 1\num\n*RESPONDER_A: [2]*\ndois\nRESPONDER_A: 9\nfim", 3),
+                         [(3, "antes"), (1, "um"), (2, "dois"), (3, "fim")])
+        self.assertEqual(f("RESPONDER_A: 1\n\nRESPONDER_A: 2\nsó o 2", 2), [(2, "só o 2")])
 
     def test_pedido_demorado_solta_a_conversa(self):
         r = self.runner(paralelos=2)

@@ -132,6 +132,21 @@ TRIVIAL_MAX = 3      # texto com até isso de caracteres (".", "ok", "👍") nã
 PENDENTE_S = 600     # ... mas vai junto com o próximo pedido de verdade da mesma pessoa, se vier em até 10 min
 PENDENTES_MAX = 5
 
+# Mensagens que chegaram enquanto o bot trabalhava: quando ele libera, as da mesma conversa rodam juntas, num pedido
+# só (veja BotRunner._juntar_lote), e não uma por vez. A mais recente é o pedido; as outras vão numeradas.
+LOTE_MAX = 25
+LOTE = """Esta é a mensagem [{n}]. Enquanto você trabalhava no pedido anterior, chegaram também as mensagens abaixo nesta \
+conversa (da mais antiga para a mais recente). Responda TUDO nesta resposta, de uma vez:
+{lista}
+
+Como responder ao lote:
+- Pode juntar tudo numa resposta só ou separar. Para separar, comece cada parte com uma linha sozinha \
+"RESPONDER_A: N" (N = o número da mensagem, de 1 a {n}): o texto e os arquivos (ENVIAR_ARQUIVO) daquela parte saem \
+como resposta àquela mensagem. O que vier antes do primeiro RESPONDER_A sai como resposta à mensagem [{n}].
+- Vários pedidos sobre o mesmo trabalho (ex.: mudanças na mesma imagem): faça uma vez só, juntando todos, em cima da \
+versão mais recente. Se dois se contradizem, vale o mais recente.
+- Mensagem que não pede nada (risada, comentário) não precisa de resposta."""
+
 
 def arquivo_de_memoria(pasta, chat):
     """memorias/<conversa>.md na pasta do bot. O nome vem do JID (não muda quando o grupo troca de nome)."""
@@ -232,6 +247,27 @@ def descrever_agendadas(lista):
 # ---------------------------------------------------------------- avisos no meio do trabalho ("AVISO: ...")
 
 LINHA_AVISO = re.compile(r"(?m)^[ \t>*_]*AVISO[*_]*:[*_]*[ \t]*(\S.*?)[ \t*_]*$")
+
+
+RESPONDER_A = r"(?mi)^[ \t*_]*RESPONDER_A:[ \t]*\[?(\d+)\]?[ \t*_]*$"
+
+
+def dividir_respostas(texto, n):
+    """Resposta a um lote: 'RESPONDER_A: 2' numa linha sozinha começa a parte que responde à mensagem 2. O que vem
+    antes da primeira linha (e número fora de 1..n) vai para a mensagem n, a mais recente. -> [(número, texto)]"""
+    partes, atual, buf = [], n, []
+    for linha in (texto or "").split("\n"):
+        achou = re.match(RESPONDER_A, linha)
+        if achou:
+            if "\n".join(buf).strip():
+                partes.append((atual, "\n".join(buf).strip()))
+            k = int(achou.group(1))
+            atual, buf = (k if 1 <= k <= n else n), []
+        else:
+            buf.append(linha)
+    if "\n".join(buf).strip():
+        partes.append((atual, "\n".join(buf).strip()))
+    return partes
 
 
 def achar_avisos(texto):
@@ -714,10 +750,36 @@ class BotRunner:
             t = self._avaliar(item, esperando, est)
             if t:
                 self.fila.itens.pop(i)
+                if item[0] == "mensagem":
+                    self._juntar_lote(i, item[1], t, est)
                 return item, t
             if item[0] == "mensagem":
                 esperando.add(str(item[1]["chat"]))
         return None
+
+    def _juntar_lote(self, pos, m, trab, est):
+        """As outras mensagens desta conversa que esperavam na fila vão junto com esta, num pedido só (m["lote"], na
+        ordem de chegada): as que não citam nada e as que citam uma resposta desta mesma conversa (trab.sessao). Fica
+        de fora a que cita outra conversa (roda à parte, em paralelo, ou espera aquela), a de uma conversa ainda
+        rodando e o áudio que ainda precisa conferir o gatilho. Chamar com a fila.cond na mão, logo depois de tirar m
+        da fila (pos: onde ela estava)."""
+        if m.get("exigir_gatilho"):
+            return
+        antes, depois = [], []
+        for i, item in enumerate(list(self.fila.itens)):
+            if len(antes) + len(depois) + 1 >= LOTE_MAX:
+                break
+            if item[0] != "mensagem" or str(item[1].get("chat")) != str(m.get("chat")) or item[1].get("exigir_gatilho"):
+                continue
+            sessao, citou = self.sessao_da_mensagem(item[1], est)
+            if self._ocupada(sessao) or (citou and sessao != trab.sessao):
+                continue
+            (antes if i < pos else depois).append(item)
+        if not antes and not depois:
+            return
+        for item in antes + depois:
+            self.fila.itens.remove(item)
+        m["lote"] = [x[1] for x in antes] + [m] + [x[1] for x in depois]
 
     def _trabalhar(self, n=0):
         self._local.n = n
@@ -756,11 +818,12 @@ class BotRunner:
             finally:
                 if item[0] == "mensagem":
                     concluir = getattr(self.canal, "concluir", None)  # a reação que ficou (erro antes da resposta)
-                    if concluir:
-                        try:
-                            concluir(item[1].get("id"))
-                        except Exception:
-                            pass
+                    if concluir:  # todas as mensagens do lote, inclusive as que não ganharam resposta citando
+                        for x in item[1].get("lote") or [item[1]]:
+                            try:
+                                concluir(x.get("id"))
+                            except Exception:
+                                pass
                 self._local.trab = None
                 with self.fila.cond:
                     self.rodando.pop(chave, None)
@@ -989,7 +1052,7 @@ class BotRunner:
         return False
 
     def enviar_resultado(self, chat, resultado, erro, info, sessao, responder_a=None, cabecalho="", restrito=False,
-                         cfg=None):
+                         cfg=None, vazio_ok=False):
         """restrito: só manda arquivo da pasta do bot (bot com lista de permissões, ou pedido de quem não é o dono).
         Quem manda o arquivo é o Pombo, não o agente: sem isso, uma linha ENVIAR_ARQUIVO pegaria qualquer arquivo
         do computador, mesmo com o agente proibido de ler fora da pasta."""
@@ -1003,7 +1066,10 @@ class BotRunner:
             texto += (f"\n\n🔒 Bloqueado pelas permissões deste bot: {', '.join(info['negadas'])}. "
                       "Dá para liberar no painel.")
         canal = self.canal
-        ids = canal.responder(chat, cabecalho + (texto or "✅ Feito."), responder_a)
+        if texto or cabecalho or not vazio_ok:
+            ids = canal.responder(chat, cabecalho + (texto or "✅ Feito."), responder_a)
+        else:  # uma parte do lote só com arquivos (ou vazia): nada de "Feito." solto
+            ids = []
         enviados = {}  # caminho real -> id da mensagem, para "| responde: ..."
         ultimo = None
         for a, legenda, responde in arquivos:
@@ -1015,6 +1081,8 @@ class BotRunner:
                     alvo = None
                     if responde:
                         alvo = ultimo if responde.lower() == "anterior" else enviados.get(os.path.realpath(responde))
+                    elif vazio_ok and not ids:  # parte do lote sem texto: o arquivo é que responde à mensagem
+                        alvo = responder_a
                     mid = canal.enviar_arquivo(chat, a, legenda=legenda, responder_a=alvo)
                     ids.append(mid)
                     if mid:
@@ -1110,6 +1178,43 @@ class BotRunner:
             trab.avisou = True
             self.fila.cond.notify_all()
 
+    def descrever_do_lote(self, n, x, anexos):
+        """Uma das mensagens do lote (não a mais recente): o número, quem mandou, o texto e os anexos dela."""
+        canal = self.canal
+        quem = (x.get("nome_de") or "").strip() or "alguém"
+        texto = (x.get("texto") or "").strip()
+        if x.get("audio"):
+            try:
+                t, falha = self.transcrever(canal.baixar(x["audio"], anexos))
+                if t:
+                    self.guardar_transcricao(x.get("id"), t)
+                texto = (texto + " " if texto else "") + (f"(áudio, transcrito) {t}" if t else
+                                                          f"(mandou um áudio, mas a transcrição falhou: {falha})")
+            except Exception as e:  # noqa: BLE001
+                texto = (texto + " " if texto else "") + f"(mandou um áudio que não baixou: {e})"
+        linhas = [f"[{n}] {quem}: {texto or '(sem texto)'}"]
+        detalhes = []
+        try:
+            for foto in x.get("fotos") or []:
+                detalhes.append(f"Mandou uma foto: {canal.baixar(foto, anexos)} (abra com a ferramenta Read).")
+            for d in x.get("arquivos") or []:
+                detalhes.append(f"Mandou o arquivo \"{d.get('nome')}\": {canal.baixar(d['anexo'], anexos)} "
+                                "(abra com a ferramenta Read).")
+            for p in x.get("pendentes") or []:
+                detalhes.extend(self.descrever_pendente(p, anexos))
+            citada = x.get("citada") or {}
+            if citada.get("texto"):
+                de = f" (de {citada['quem']})" if citada.get("quem") else ""
+                detalhes.append(f"Respondendo a esta mensagem{de}: «{citada['texto'][:500]}»")
+            midias = getattr(canal, "midias_do_contexto", None)
+            if midias:
+                ja = {a[1] for p in (x.get("pendentes") or []) for a in
+                      (list(p.get("fotos") or []) + [d["anexo"] for d in p.get("arquivos") or []])}
+                detalhes.extend(midias(x, anexos, ja))
+        except Exception as e:  # noqa: BLE001 (um anexo que não vem não derruba o lote)
+            self.log(f"anexos da mensagem {n} do lote não vieram ({e})")
+        return linhas + ["    " + d for d in detalhes]
+
     def descrever_pendente(self, p, anexos):
         """Uma mensagem curta ou só com anexo que veio antes deste pedido: entra como contexto dele."""
         canal = self.canal
@@ -1126,8 +1231,15 @@ class BotRunner:
 
     def processar_mensagem(self, m, trab=None):
         """m: mensagem no formato comum (chat, id, de, texto, audio, fotos, arquivos, citada, contexto). trab: o
-        Trabalho que o _escolher montou (a sessão já escolhida); sem ele, escolhe aqui."""
+        Trabalho que o _escolher montou (a sessão já escolhida); sem ele, escolhe aqui.
+        m["lote"]: as mensagens desta conversa que esperavam na fila (veja _juntar_lote). A mais recente é o pedido
+        (responde a ela) e as outras vão numeradas no prompt, cada uma com a reação dela até o fim."""
         inicio = time.time()
+        lote = m.get("lote") or []
+        if len(lote) > 1:
+            m = lote[-1]
+        else:
+            lote = []
         canal = self.canal
         chat, mid = m["chat"], m.get("id")
         anexos = config.caminho("anexos", self.id)
@@ -1153,6 +1265,7 @@ class BotRunner:
                 return
             transcrito = resto
         andamento = canal.andamento(chat, mid)
+        outras = [canal.andamento(chat, x.get("id")) for x in lote[:-1]] if hasattr(canal, "concluir") else []
         deu_erro = True  # uma exceção no meio também é erro
         try:
             audio = m.get("audio")
@@ -1213,6 +1326,9 @@ class BotRunner:
                 extras.append(f"{como}{quem}: «{citada['texto'][:CITADA_MAX]}»")
             if m.get("contexto"):
                 extras.append(m["contexto"])
+            if lote:
+                extras.append(LOTE.format(n=len(lote), lista="\n".join(
+                    l for i, x in enumerate(lote[:-1], 1) for l in self.descrever_do_lote(i, x, anexos))))
             minhas = [a for a in (self.estado.ler().get("agendadas") or []) if a["chat"] == str(chat)]
             if minhas:
                 extras.append(descrever_agendadas(minhas))
@@ -1266,6 +1382,8 @@ class BotRunner:
             self.estado.atualizar(atual)
         finally:
             andamento.fim(erro=deu_erro)
+            for a in outras:
+                a.fim(erro=deu_erro)
         resultado = self.pedido_de_acesso(m, texto or transcrito or "", resultado)
         resultado = tirar_avisos(resultado, avisos.enviados)
         if not resultado and avisos.enviados and not erro:
@@ -1274,8 +1392,17 @@ class BotRunner:
                            nome=m.get("nome_conversa") or "")
             self.log(f"respondido só com {len(avisos.enviados)} aviso(s)")
             return
-        enviado, n_arq = self.enviar_resultado(chat, resultado, erro, info, nova, mid, restrito=bool(m.get("convidado")),
-                                               cfg=cfg)
+        restrito = any(x.get("convidado") for x in lote or [m])
+        if lote and re.search(RESPONDER_A, resultado or ""):
+            enviado, n_arq = "", 0
+            partes_resp = dividir_respostas(resultado, len(lote)) or [(len(lote), "")]
+            for k, (n, parte) in enumerate(partes_resp):
+                ultima = k == len(partes_resp) - 1
+                t, a = self.enviar_resultado(chat, parte, erro if ultima else None, info if ultima else {}, nova,
+                                             lote[n - 1].get("id"), restrito=restrito, cfg=cfg, vazio_ok=True)
+                enviado, n_arq = (enviado + "\n\n" + t).strip(), n_arq + a
+        else:
+            enviado, n_arq = self.enviar_resultado(chat, resultado, erro, info, nova, mid, restrito=restrito, cfg=cfg)
         self.registrar(inicio, "mensagem", prompt, enviado, erro, info, nova, chat=chat, nome=m.get("nome_conversa") or "")
         self.log(f"respondido ({len(enviado)} caracteres, {n_arq} arquivos)" + (f"; erro: {erro}" if erro else ""))
 
